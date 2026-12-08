@@ -396,7 +396,7 @@ namespace UnityEngine
         public Mesh sharedMesh
         {
             get { return _shared; }
-            set { _shared = value; }
+            set { _shared = value; _instance = null; }
         }
 
         /// <summary>Instance mesh: cloned from the shared mesh on first access (Unity semantics).</summary>
