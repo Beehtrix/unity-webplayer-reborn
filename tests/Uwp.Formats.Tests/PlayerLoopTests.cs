@@ -356,5 +356,28 @@ namespace Uwp.Formats.Tests
             Assert.True(exit == 0, "stderr: " + stderr);
             Assert.Contains("60/60 completed", stdout.ToString());
         }
+
+        // Issue #38: BOXGAME is the M4 first-playable target. It boots its splash scene, runs Update and OnGUI
+        // every frame, and raises no exceptions. zero is the bound because the count is zero today; a regression
+        // that starts throwing in the splash loop must fail here rather than pass on a "completed N frames" check.
+        [SkippableFact]
+        public void RunHeadless_M4Target_BoxgameBootsSplashWithoutExceptions()
+        {
+            string path = TestBundles.Require("www.kongregate.com__boxgame.unity3d");
+
+            var stdout = new StringWriter();
+            var stderr = new StringWriter();
+            int exit = CliApp.Run(new[] { "run-headless", path, "--frames", "120" }, stdout, stderr);
+
+            Assert.True(exit == 0, "stderr: " + stderr);
+            string text = stdout.ToString();
+            Assert.Contains("120/120 completed", text);
+            Assert.Contains("'mainData'", text);
+            Assert.Contains("OnGUI", text);
+
+            string exceptions = text.Split('\n')
+                .Single(line => line.StartsWith("Exceptions:", StringComparison.Ordinal));
+            Assert.Equal("0", exceptions.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1]);
+        }
     }
 }
