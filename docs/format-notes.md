@@ -602,6 +602,15 @@ All files seen so far carry type trees. If a sample without type trees turns
 up, its layout will need a per-version type database. AssetRipper has the most
 complete one; use it for cross-checking, not as code to copy.
 
+### 9c. TextMesh (class 102) serialized fields
+
+Observed by reading class 102 objects of the testdata bundles with the shim's SerializedFile reader (no
+external source). The union of keys seen: `m_GameObject` (PPtr), `m_Text` (string), `m_OffsetZ`,
+`m_CharacterSize`, `m_LineSpacing`, `m_Anchor` (int16), `m_Alignment` (int16), `m_TabSize`, `m_FontSize`
+(int32), `m_FontStyle` (int32), `m_Font` (PPtr), `m_Color` (color), `m_RichText` (bool). The BOXGAME
+objects have no `m_Color` or `m_RichText`; they appear on objects from other bundles. Whether a missing
+`m_Color` means "keep the shim default" is `[verify]`. The loader binds these in `BuiltinComponentFactory`.
+
 ---
 
 ### 9b. Unity 2.x SerializedFile layout (formats 5, 6, 7)

@@ -77,6 +77,7 @@ internal static class BuiltinComponentFactory
         [ClassSkinnedMeshRenderer] = "SkinnedMeshRenderer",
         [ClassPhysicMaterial] = "PhysicMaterial",
         [ClassAnimator] = "Animator",
+        [102] = "TextMesh",
     };
 
     /// <summary>True when the class is a built-in this factory can create.</summary>
@@ -245,6 +246,13 @@ internal static class BuiltinComponentFactory
         Component(ClassAnimation, () => new UE.Animation());
         Component(FA.ClassId.GUITexture, () => new UE.GUITexture(),
             ("m_Texture", "texture"), ("m_Color", "color"), ("m_PixelInset", "pixelInset"));
+        // TextMesh (class 102). Field names observed in the bundles' type trees; m_Color and m_RichText were
+        // seen on some objects only, and the binder skips fields that are absent.
+        Component(102, () => new UE.TextMesh(),
+            ("m_Text", "text"), ("m_Font", "font"), ("m_FontSize", "fontSize"), ("m_FontStyle", "fontStyle"),
+            ("m_CharacterSize", "characterSize"), ("m_LineSpacing", "lineSpacing"), ("m_TabSize", "tabSize"),
+            ("m_OffsetZ", "offsetZ"), ("m_Anchor", "anchor"), ("m_Alignment", "alignment"),
+            ("m_Color", "color"), ("m_RichText", "richText"));
         Component(FA.ClassId.GUIText, () => new UE.GUIText(),
             ("m_Text", "text"), ("m_Font", "font"), ("m_FontSize", "fontSize"), ("m_Color", "color"),
             ("m_PixelOffset", "pixelOffset"), ("m_Alignment", "alignment"), ("m_Anchor", "anchor"));
