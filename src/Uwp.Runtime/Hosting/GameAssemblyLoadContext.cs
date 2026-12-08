@@ -98,6 +98,12 @@ public sealed class GameAssemblyLoadContext : AssemblyLoadContext
     /// <summary>The UnityEngine shim, shared with the default context.</summary>
     public static Assembly ShimAssembly { get; } = typeof(UnityEngine.Object).Assembly;
 
+    /// <summary>Simple name of the uGUI shim assembly.</summary>
+    public const string UiAssemblyName = "UnityEngine.UI";
+
+    /// <summary>The uGUI shim (<c>UnityEngine.UI</c>), shared with the default context.</summary>
+    public static Assembly UiShimAssembly { get; } = typeof(UnityEngine.UI.Graphic).Assembly;
+
     /// <summary>The assembly that holds <see cref="BclCompat"/>; rewritten game code references it by name.</summary>
     public static Assembly CompatAssembly { get; } = typeof(BclCompat).Assembly;
 
@@ -184,6 +190,18 @@ public sealed class GameAssemblyLoadContext : AssemblyLoadContext
             lock (_gate)
             {
                 return _log.ToArray();
+            }
+        }
+    }
+
+    /// <summary>Every bundle assembly accepted by the denylist and parsed as a CLI image (rewritten), whether or not loaded.</summary>
+    public IReadOnlyList<BundleAssemblyImage> AcceptedBundleImages
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _images.ToArray();
             }
         }
     }
@@ -285,10 +303,23 @@ public sealed class GameAssemblyLoadContext : AssemblyLoadContext
         string simple = assemblyName.Name ?? string.Empty;
         string requested = assemblyName.FullName;
 
-        if (IsShimName(simple))
+        if (simple == "UnityEngine")
         {
             Record(requested, AssemblyResolutionDecision.ShimAlias, ShimAssembly.FullName, "UnityEngine shim");
             return ShimAssembly;
+        }
+
+        if (simple == "UnityEngine.UI")
+        {
+            Record(requested, AssemblyResolutionDecision.ShimAlias, UiShimAssembly.FullName, "UnityEngine.UI shim (uGUI)");
+            return UiShimAssembly;
+        }
+
+        if (IsShimName(simple))
+        {
+            // Other UnityEngine.* assemblies (e.g. UnityEngine.Cloud.Analytics) have no shim and are not shipped by the bundle.
+            Record(requested, AssemblyResolutionDecision.NotFound, null, "no shim assembly for this UnityEngine.* name");
+            return null;
         }
 
         if (simple == CompatAssembly.GetName().Name)
