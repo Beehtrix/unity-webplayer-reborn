@@ -504,14 +504,15 @@ public class LoaderGapTests
         // Class 89 (Cubemap) is referenced by material textures, which are bound now (#60). Cubemaps are not supported
         // yet, so that one warning is expected; any other unsupported built-in class is still a gap.
         // Audio effect filters (164, 168, 170) in angry-bots level0, now loaded as build index 0 (#85), are unsupported (#90).
+        bool isAngryBots = string.Equals(name, "angry-bots.unity3d", StringComparison.Ordinal);
         Assert.DoesNotContain(loader.Warnings, w => w.Contains("built-in class", StringComparison.Ordinal)
             && !w.Contains("built-in class 89 ", StringComparison.Ordinal)
-            && !w.Contains("built-in class 164 ", StringComparison.Ordinal)
-            && !w.Contains("built-in class 168 ", StringComparison.Ordinal)
-            && !w.Contains("built-in class 170 ", StringComparison.Ordinal));
+            && !(isAngryBots && (w.Contains("built-in class 164 ", StringComparison.Ordinal)
+                || w.Contains("built-in class 168 ", StringComparison.Ordinal)
+                || w.Contains("built-in class 170 ", StringComparison.Ordinal))));
         // angry-bots level0 (now loaded as build index 0, #85) has a format-2 texture the decoder does not cover yet (#89).
         Assert.DoesNotContain(loader.Warnings, w => w.Contains("is not decoded", StringComparison.Ordinal)
-            && !w.Contains("format 2 is not decoded", StringComparison.Ordinal));
+            && !(isAngryBots && w.Contains("format 2 is not decoded", StringComparison.Ordinal)));
         Assert.DoesNotContain(loader.Warnings, w => w.Contains("external '", StringComparison.Ordinal));
         Assert.DoesNotContain(loader.Warnings, w => w.Contains("mesh", StringComparison.Ordinal));
     }
