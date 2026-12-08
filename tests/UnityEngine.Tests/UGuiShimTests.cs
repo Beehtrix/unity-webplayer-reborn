@@ -217,14 +217,16 @@ namespace UnityEngine.Tests
         {
             var scaler = new CanvasScaler
             {
-                m_ReferenceResolution = new Vector2(1920f, 1080f),
+                referenceResolution = new Vector2(1920f, 1080f),
+                referencePixelsPerUnit = 50f,
                 uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize,
                 screenMatchMode = CanvasScaler.ScreenMatchMode.Expand,
             };
 
             scaler.SetScaleFactor(2f);
 
-            Assert.Equal(new Vector2(1920f, 1080f), scaler.m_ReferenceResolution);
+            Assert.Equal(new Vector2(1920f, 1080f), scaler.referenceResolution);
+            Assert.Equal(50f, scaler.referencePixelsPerUnit);
             Assert.Equal(CanvasScaler.ScaleMode.ScaleWithScreenSize, scaler.uiScaleMode);
             Assert.Equal(CanvasScaler.ScreenMatchMode.Expand, scaler.screenMatchMode);
             Assert.Equal(2f, scaler.scaleFactor);
@@ -261,6 +263,93 @@ namespace UnityEngine.Tests
 
             Assert.Equal(Color.white, block.normalColor);
             Assert.Equal(1.5f, block.colorMultiplier);
+        }
+
+        [Fact]
+        public void ToggleAndButton_EventProperties_SupportGetAndSet()
+        {
+            var toggle = new Toggle();
+            var customToggleEvent = new Toggle.ToggleEvent();
+            toggle.onValueChanged = customToggleEvent;
+            Assert.Same(customToggleEvent, toggle.onValueChanged);
+
+            var button = new Button();
+            var customClickEvent = new Button.ButtonClickedEvent();
+            button.onClick = customClickEvent;
+            Assert.Same(customClickEvent, button.onClick);
+        }
+
+        [Fact]
+        public void EventSystem_Current_HasPublicSetter()
+        {
+            var prev = EventSystem.current;
+            try
+            {
+                var es = new GameObject("ES").AddComponent<EventSystem>();
+                EventSystem.current = es;
+                Assert.Same(es, EventSystem.current);
+            }
+            finally
+            {
+                EventSystem.current = prev;
+            }
+        }
+
+        [Fact]
+        public void RectTransform_Anchors_DefaultAndStoreValues()
+        {
+            var rt = new GameObject("RT").AddComponent<RectTransform>();
+            Assert.Equal(new Vector2(0f, 0f), rt.anchorMin);
+            Assert.Equal(new Vector2(1f, 1f), rt.anchorMax);
+
+            rt.anchorMin = new Vector2(0.25f, 0.25f);
+            rt.anchorMax = new Vector2(0.75f, 0.75f);
+            Assert.Equal(new Vector2(0.25f, 0.25f), rt.anchorMin);
+            Assert.Equal(new Vector2(0.75f, 0.75f), rt.anchorMax);
+        }
+
+        [Fact]
+        public void TextAndImage_StyleAndFillProperties_StoreValues()
+        {
+            var text = new GameObject("Txt").AddComponent<Text>();
+            text.alignment = TextAnchor.MiddleCenter;
+            text.fontStyle = FontStyle.Bold;
+            text.horizontalOverflow = HorizontalWrapMode.Overflow;
+            text.lineSpacing = 1.25f;
+            Assert.Equal(TextAnchor.MiddleCenter, text.alignment);
+            Assert.Equal(FontStyle.Bold, text.fontStyle);
+            Assert.Equal(HorizontalWrapMode.Overflow, text.horizontalOverflow);
+            Assert.Equal(1.25f, text.lineSpacing);
+
+            var image = new GameObject("Img").AddComponent<Image>();
+            image.type = Image.Type.Filled;
+            image.fillMethod = Image.FillMethod.Radial360;
+            image.fillOrigin = 2;
+            Assert.Equal(Image.Type.Filled, image.type);
+            Assert.Equal(Image.FillMethod.Radial360, image.fillMethod);
+            Assert.Equal(2, image.fillOrigin);
+        }
+
+        [Fact]
+        public void PointerEventData_InputPropertiesAndUse_Work()
+        {
+            var go = new GameObject("Target");
+            var data = new PointerEventData(null!)
+            {
+                button = PointerEventData.InputButton.Right,
+                pointerPress = go,
+                clickCount = 2,
+                dragging = true,
+            };
+
+            Assert.Equal(PointerEventData.InputButton.Right, data.button);
+            Assert.Same(go, data.pointerPress);
+            Assert.Equal(2, data.clickCount);
+            Assert.True(data.dragging);
+            Assert.False(data.used);
+
+            data.Use();
+            Assert.True(data.used);
         }
     }
 }

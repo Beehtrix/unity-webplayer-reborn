@@ -46,6 +46,23 @@ namespace UnityEngine.UI
     /// <summary>Displays a sprite. Sprite, fill and aspect are stored; no sprite is rasterized yet.</summary>
     public partial class Image : MaskableGraphic
     {
+        public enum Type
+        {
+            Simple = 0,
+            Sliced = 1,
+            Tiled = 2,
+            Filled = 3,
+        }
+
+        public enum FillMethod
+        {
+            Horizontal = 0,
+            Vertical = 1,
+            Radial90 = 2,
+            Radial180 = 3,
+            Radial360 = 4,
+        }
+
         public Sprite sprite { get; set; }
 
         public Sprite overrideSprite
@@ -53,6 +70,9 @@ namespace UnityEngine.UI
             set { sprite = value; }
         }
 
+        public Type type { get; set; }
+        public FillMethod fillMethod { get; set; }
+        public int fillOrigin { get; set; }
         public float fillAmount { get; set; } = 1f;
         public bool preserveAspect { get; set; }
 
@@ -84,7 +104,11 @@ namespace UnityEngine.UI
         public int resizeTextMinSize { get; set; }
         public int resizeTextMaxSize { get; set; }
         public bool supportRichText { get; set; }
+        public TextAnchor alignment { get; set; }
+        public FontStyle fontStyle { get; set; }
+        public HorizontalWrapMode horizontalOverflow { get; set; }
         public VerticalWrapMode verticalOverflow { get; set; }
+        public float lineSpacing { get; set; } = 1f;
 
         public TextGenerator cachedTextGeneratorForLayout => new TextGenerator();
 

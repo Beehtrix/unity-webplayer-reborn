@@ -56,7 +56,7 @@ namespace UnityEngine.UI
     /// <summary>Button. Pointer clicks invoke <see cref="onClick"/> while the button is interactable.</summary>
     public partial class Button : Selectable, IPointerClickHandler
     {
-        public ButtonClickedEvent onClick { get; } = new ButtonClickedEvent();
+        public ButtonClickedEvent onClick { get; set; } = new ButtonClickedEvent();
 
         public virtual void OnPointerClick(PointerEventData eventData)
         {
@@ -86,7 +86,13 @@ namespace UnityEngine.UI
     {
         private bool _isOn;
 
-        public ToggleEvent onValueChanged = new ToggleEvent();
+        private ToggleEvent _onValueChanged = new ToggleEvent();
+
+        public ToggleEvent onValueChanged
+        {
+            get { return _onValueChanged; }
+            set { _onValueChanged = value; }
+        }
 
         public ToggleGroup group { get; set; }
 

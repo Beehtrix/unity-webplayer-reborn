@@ -66,11 +66,24 @@ namespace UnityEngine.EventSystems
         }
 
         public EventSystem eventSystem { get; private set; }
+        public virtual bool used { get; protected set; }
+
+        public virtual void Use()
+        {
+            used = true;
+        }
     }
 
     /// <summary>Pointer state for one pointer (mouse, touch). Fields are set by the caller.</summary>
     public partial class PointerEventData : BaseEventData
     {
+        public enum InputButton
+        {
+            Left = 0,
+            Right = 1,
+            Middle = 2,
+        }
+
         public PointerEventData(EventSystem eventSystem) : base(eventSystem)
         {
         }
@@ -80,8 +93,12 @@ namespace UnityEngine.EventSystems
         public Vector2 delta { get; set; }
         public Vector2 scrollDelta { get; set; }
         public GameObject pointerEnter { get; set; }
+        public GameObject pointerPress { get; set; }
         public GameObject pointerDrag { get; set; }
         public Camera pressEventCamera { get; set; }
+        public InputButton button { get; set; }
+        public int clickCount { get; set; }
+        public bool dragging { get; set; }
     }
 
     /// <summary>One raycast hit reported by a <see cref="BaseRaycaster"/>.</summary>
@@ -108,7 +125,7 @@ namespace UnityEngine.EventSystems
         public static EventSystem current
         {
             get { return _current; }
-            internal set { _current = value; }
+            set { _current = value; }
         }
 
         public GameObject currentSelectedGameObject { get; set; }

@@ -46,6 +46,13 @@ namespace UnityEngine
         Overflow = 1,
     }
 
+    /// <summary>Horizontal wrapping mode for UI text.</summary>
+    public enum HorizontalWrapMode
+    {
+        Wrap = 0,
+        Overflow = 1,
+    }
+
     /// <summary>Rectangle transform used by uGUI. Anchors, pivot and size are stored; world corners are approximated.</summary>
     public partial class RectTransform : Transform
     {
@@ -57,6 +64,8 @@ namespace UnityEngine
 
         public Vector2 anchoredPosition { get; set; }
         public Vector3 anchoredPosition3D { get; set; }
+        public Vector2 anchorMin { get; set; } = new Vector2(0f, 0f);
+        public Vector2 anchorMax { get; set; } = new Vector2(1f, 1f);
         public Vector2 sizeDelta { get; set; }
         public Vector2 pivot { get; set; } = new Vector2(0.5f, 0.5f);
         public Vector2 offsetMin { get; set; }

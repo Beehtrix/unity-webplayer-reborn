@@ -25,8 +25,20 @@ namespace UnityEngine.UI
             Shrink = 2,
         }
 
-        public float m_ReferencePixelsPerUnit = 100f;
-        public Vector2 m_ReferenceResolution = new Vector2(800f, 600f);
+        private float m_ReferencePixelsPerUnit = 100f;
+        private Vector2 m_ReferenceResolution = new Vector2(800f, 600f);
+
+        public float referencePixelsPerUnit
+        {
+            get { return m_ReferencePixelsPerUnit; }
+            set { m_ReferencePixelsPerUnit = value; }
+        }
+
+        public Vector2 referenceResolution
+        {
+            get { return m_ReferenceResolution; }
+            set { m_ReferenceResolution = value; }
+        }
 
         public ScaleMode uiScaleMode { get; set; }
         public ScreenMatchMode screenMatchMode { get; set; }
