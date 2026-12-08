@@ -161,7 +161,7 @@ public sealed class GameAssemblyLoadContext : AssemblyLoadContext
 
                     _images[i] = new BundleAssemblyImage(image.EntryPath, image.AssemblyName, bytes);
                 }
-                catch (Exception ex) when (ex is BadImageFormatException or ArgumentException or IOException)
+                catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
                     Record(image.EntryPath, AssemblyResolutionDecision.BindingRewriteSkipped, null,
                         $"{ex.GetType().Name}: {ex.Message}; loaded unchanged");
