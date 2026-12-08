@@ -1,0 +1,165 @@
+#nullable enable
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
+using System.Threading;
+
+namespace Uwp.Runtime.Hosting;
+
+/// <summary>
+/// Runtime helpers that game assemblies are rewritten to call by <see cref="BindingRewriter"/>. They stand in for
+/// members that .NET Core does not provide (or provides only as runtime stubs that throw
+/// <see cref="PlatformNotSupportedException"/>). Game code never references this type directly; it is reached only
+/// through the rewritten call sites and stubs, and the load context resolves the <c>Uwp.Runtime</c> assembly name to
+/// this assembly.
+/// </summary>
+public static class BclCompat
+{
+    private static readonly object Gate = new();
+    private static readonly List<string> UnresolvedNatives = new();
+    private static readonly ConditionalWeakTable<object, string?> ApplicationBases = new();
+
+    /// <summary>Number of delegate <c>BeginInvoke</c> calls executed through <see cref="BeginInvoke"/>.</summary>
+    public static int BeginInvokeCalls;
+
+    /// <summary>Number of calls that reached a managed stub for an unresolved <c>__Internal</c> P/Invoke.</summary>
+    public static int UnresolvedNativeCalls;
+
+    /// <summary>Distinct <c>library!entry</c> names of <c>__Internal</c> P/Invokes that were called, in first-call order.</summary>
+    public static IReadOnlyList<string> UnresolvedNativeEntries
+    {
+        get
+        {
+            lock (Gate)
+            {
+                return UnresolvedNatives.ToArray();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Replacement for <c>Delegate.BeginInvoke</c>. Runs the delegate synchronously and returns an already-completed
+    /// <see cref="IAsyncResult"/>; the callback, if any, is invoked before returning, as the completion of a
+    /// synchronous operation.
+    /// </summary>
+    public static IAsyncResult BeginInvoke(Delegate target, object?[] args, AsyncCallback? callback, object? state)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        Interlocked.Increment(ref BeginInvokeCalls);
+
+        object? result = null;
+        Exception? error = null;
+        try
+        {
+            result = target.DynamicInvoke(args);
+        }
+        catch (System.Reflection.TargetInvocationException ex)
+        {
+            error = ex.InnerException ?? ex;
+        }
+        catch (Exception ex)
+        {
+            error = ex;
+        }
+
+        var completed = new CompletedAsyncResult(state, result, error);
+        callback?.Invoke(completed);
+        return completed;
+    }
+
+    /// <summary>Replacement for <c>Delegate.EndInvoke</c>: returns the stored result or rethrows the stored exception.</summary>
+    public static object? EndInvoke(Delegate target, IAsyncResult asyncResult)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(asyncResult);
+        if (asyncResult is not CompletedAsyncResult completed)
+        {
+            throw new ArgumentException("The IAsyncResult was not produced by a rewritten BeginInvoke.", nameof(asyncResult));
+        }
+
+        if (completed.Error is not null)
+        {
+            ExceptionDispatchInfo.Throw(completed.Error);
+        }
+
+        return completed.Result;
+    }
+
+    /// <summary>Replacement for <c>AppDomainSetup.set_ApplicationBase</c>; the value is kept per setup object.</summary>
+    public static void SetApplicationBase(object setup, string? value)
+    {
+        ArgumentNullException.ThrowIfNull(setup);
+        ApplicationBases.AddOrUpdate(setup, value);
+    }
+
+    /// <summary>Replacement for <c>AppDomainSetup.get_ApplicationBase</c>.</summary>
+    public static string? GetApplicationBase(object setup)
+    {
+        ArgumentNullException.ThrowIfNull(setup);
+        return ApplicationBases.TryGetValue(setup, out string? value) ? value : null;
+    }
+
+    /// <summary>
+    /// Replacement for <c>AppDomain.CreateDomain(string, Evidence, AppDomainSetup)</c>, which .NET Core removed. The
+    /// call site binds; executing it throws, because the Unity Web Player has no second application domain to offer.
+    /// </summary>
+    public static AppDomain CreateDomain(string? friendlyName, object? evidence, object? setup) =>
+        throw new PlatformNotSupportedException(
+            $"AppDomain.CreateDomain('{friendlyName}') is not available on this runtime (.NET 10 has no secondary application domains).");
+
+    /// <summary>
+    /// Replacement for the instance method <c>AppDomain.DoCallBack(CrossAppDomainDelegate)</c>, removed in .NET Core.
+    /// Binds at prepare time; executing it throws.
+    /// </summary>
+    public static void DoCallBack(AppDomain domain, CrossAppDomainDelegate callBackDelegate) =>
+        throw new PlatformNotSupportedException("AppDomain.DoCallBack is not available on this runtime.");
+
+    /// <summary>
+    /// Managed stub body for a rewritten <c>__Internal</c> P/Invoke. Records the call and returns; the caller receives
+    /// the default value of the declared return type. No native code runs.
+    /// </summary>
+    public static void UnresolvedNative(string library, string entry)
+    {
+        Interlocked.Increment(ref UnresolvedNativeCalls);
+        string key = library + "!" + entry;
+        lock (Gate)
+        {
+            if (!UnresolvedNatives.Contains(key))
+            {
+                UnresolvedNatives.Add(key);
+            }
+        }
+    }
+
+    private sealed class CompletedAsyncResult : IAsyncResult
+    {
+        private readonly ManualResetEvent _wait = new(initialState: true);
+
+        public CompletedAsyncResult(object? state, object? result, Exception? error)
+        {
+            AsyncState = state;
+            Result = result;
+            Error = error;
+        }
+
+        public object? AsyncState { get; }
+
+        public WaitHandle AsyncWaitHandle => _wait;
+
+        public bool CompletedSynchronously => true;
+
+        public bool IsCompleted => true;
+
+        public object? Result { get; }
+
+        public Exception? Error { get; }
+    }
+}
+
+/// <summary>
+/// Stand-in for <c>System.CrossAppDomainDelegate</c>, which .NET Core removed. Game code that names the mscorlib type is
+/// retargeted to this one by <see cref="BindingRewriter"/>.
+/// </summary>
+public delegate void CrossAppDomainDelegate();
