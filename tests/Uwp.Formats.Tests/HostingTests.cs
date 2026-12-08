@@ -19,7 +19,7 @@ namespace Uwp.Formats.Tests;
 
 /// <summary>
 /// Tests for <see cref="GameAssemblyLoadContext"/>, <see cref="ShimBindingChecker"/> and <c>uwp shim-check</c>.
-/// Most cases use a synthetic game assembly emitted in-process; real-bundle cases no-op when testdata/ is absent.
+/// Most cases use a synthetic game assembly emitted in-process; real-bundle cases are skipped when testdata/ is absent.
 /// </summary>
 public class HostingTests
 {
@@ -143,20 +143,6 @@ public class HostingTests
             "2019.4.40f1",
             "2019.4.40f1_rev",
             files.Select(f => (f.name, f.data, 0u)).ToArray());
-
-    private static string? FindBundle(string name)
-    {
-        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "testdata", name);
-            if (File.Exists(candidate))
-            {
-                return candidate;
-            }
-        }
-
-        return null;
-    }
 
     // ---------------------------------------------------------------------
     // GameAssemblyLoadContext: resolution policy
@@ -376,21 +362,17 @@ public class HostingTests
     }
 
     // ---------------------------------------------------------------------
-    // Real bundles (opt-in: no-op when testdata/ is absent)
+    // Real bundles (skipped when testdata/ is absent)
     // ---------------------------------------------------------------------
 
-    [Theory]
+    [SkippableTheory]
     [InlineData("tropical-skiing.unity3d")]          // ships Unity's own UnityEngine.dll and mscorlib.dll
     [InlineData("angry-bots.unity3d")]
     [InlineData("lego-star-wars-yoda-chronicles.unity3d")]
     [InlineData("slender-eight-pages.unity3d")]
     public void RealBundle_ShimCheck_DeniesBundledRuntimeAndLoadsGameAssemblies(string bundle)
     {
-        string? path = FindBundle(bundle);
-        if (path is null)
-        {
-            return;
-        }
+        string path = TestBundles.Require(bundle);
 
         var entries = new List<(string Name, byte[] Data)>();
         using (BundleFile file = BundleReader.Open(path))
