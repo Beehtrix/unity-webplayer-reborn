@@ -1,0 +1,547 @@
+// Clean-room UnityEngine shim: Mesh data (managed arrays, no GPU upload in M2).
+// Array getters return the stored array (no copy), matching the cheap path of Unity's API.
+
+using System;
+using System.Collections.Generic;
+
+namespace UnityEngine
+{
+    public partial class Mesh : Object
+    {
+        private Vector3[] _vertices = new Vector3[0];
+        private Vector3[] _normals;
+        private Vector4[] _tangents;
+        private Vector2[] _uv;
+        private Vector2[] _uv1;
+        private Vector2[] _uv2;
+        private Color[] _colors;
+        private readonly List<int[]> _submeshes = new List<int[]> { new int[0] };
+        private readonly Dictionary<int, int[]> _stripSources = new Dictionary<int, int[]>();
+        private Bounds _bounds;
+        private bool _boundsSet;
+
+        public Mesh()
+        {
+        }
+
+        public Vector3[] vertices
+        {
+            get { return _vertices; }
+            set { _vertices = value ?? new Vector3[0]; _boundsSet = false; }
+        }
+
+        public int vertexCount
+        {
+            get { return _vertices.Length; }
+        }
+
+        public Vector3[] normals
+        {
+            get { return _normals ?? new Vector3[0]; }
+            set { _normals = value; }
+        }
+
+        public Vector4[] tangents
+        {
+            get { return _tangents ?? new Vector4[0]; }
+            set { _tangents = value; }
+        }
+
+        public Vector2[] uv
+        {
+            get { return _uv ?? new Vector2[0]; }
+            set { _uv = value; }
+        }
+
+        public Vector2[] uv1
+        {
+            get { return _uv1 ?? new Vector2[0]; }
+            set { _uv1 = value; }
+        }
+
+        public Vector2[] uv2
+        {
+            get { return _uv2 ?? new Vector2[0]; }
+            set { _uv2 = value; }
+        }
+
+        public Color[] colors
+        {
+            get { return _colors ?? new Color[0]; }
+            set { _colors = value; }
+        }
+
+        public int subMeshCount
+        {
+            get { return _submeshes.Count; }
+        }
+
+        /// <summary>Triangle indices of submesh 0.</summary>
+        public int[] triangles
+        {
+            get { return GetTriangles(0); }
+            set { SetTriangles(value, 0); }
+        }
+
+        public Bounds bounds
+        {
+            get
+            {
+                if (!_boundsSet) ComputeBounds();
+                return _bounds;
+            }
+            set
+            {
+                _bounds = value;
+                _boundsSet = true;
+            }
+        }
+
+        public int[] GetTriangles(int submesh)
+        {
+            return _submeshes[CheckSubmesh(submesh)];
+        }
+
+        public void SetTriangles(int[] triangles, int submesh)
+        {
+            if (triangles == null) throw new ArgumentNullException("triangles");
+            int index = CheckSubmesh(submesh);
+            _submeshes[index] = triangles;
+            _stripSources.Remove(index);
+        }
+
+        /// <summary>Triangle strip indices stored for a submesh (the strip set via SetTriangleStrip), else its triangle list.</summary>
+        public int[] GetTriangleStrip(int submesh)
+        {
+            int index = CheckSubmesh(submesh);
+            int[] strip;
+            return _stripSources.TryGetValue(index, out strip) ? strip : _submeshes[index];
+        }
+
+        /// <summary>Expands a triangle strip into triangles (alternating winding; degenerate triangles dropped).</summary>
+        public void SetTriangleStrip(int[] strip, int submesh)
+        {
+            if (strip == null) throw new ArgumentNullException("strip");
+            int index = CheckSubmesh(submesh);
+            List<int> tris = new List<int>();
+            for (int i = 0; i + 2 < strip.Length; i++)
+            {
+                int a = i % 2 == 0 ? strip[i] : strip[i + 1];
+                int b = i % 2 == 0 ? strip[i + 1] : strip[i];
+                int c = strip[i + 2];
+                if (a == b || b == c || a == c) continue;
+                tris.Add(a); tris.Add(b); tris.Add(c);
+            }
+            _submeshes[index] = tris.ToArray();
+            _stripSources[index] = strip;
+        }
+
+        public void SetIndices(int[] indices, MeshTopology topology, int submesh)
+        {
+            if (topology != MeshTopology.Triangles) throw new NotSupportedException("Only triangle topology is supported.");
+            SetTriangles(indices, submesh);
+        }
+
+        public void Clear()
+        {
+            Clear(true);
+        }
+
+        public void Clear(bool keepVertexLayout)
+        {
+            _vertices = new Vector3[0];
+            _normals = null;
+            _tangents = null;
+            _uv = null;
+            _uv1 = null;
+            _uv2 = null;
+            _colors = null;
+            _submeshes.Clear();
+            _submeshes.Add(new int[0]);
+            _stripSources.Clear();
+            _boundsSet = false;
+        }
+
+        public void RecalculateNormals()
+        {
+            Vector3[] v = _vertices;
+            float[] nx = new float[v.Length], ny = new float[v.Length], nz = new float[v.Length];
+            foreach (int[] tris in _submeshes)
+            {
+                for (int t = 0; t + 2 < tris.Length; t += 3)
+                {
+                    int i0 = tris[t], i1 = tris[t + 1], i2 = tris[t + 2];
+                    if (i0 >= v.Length || i1 >= v.Length || i2 >= v.Length) continue;
+                    float ax = v[i1].x - v[i0].x, ay = v[i1].y - v[i0].y, az = v[i1].z - v[i0].z;
+                    float bx = v[i2].x - v[i0].x, by = v[i2].y - v[i0].y, bz = v[i2].z - v[i0].z;
+                    // Cross product: area-weighted face normal (accumulated per vertex).
+                    float cx = ay * bz - az * by, cy = az * bx - ax * bz, cz = ax * by - ay * bx;
+                    nx[i0] += cx; ny[i0] += cy; nz[i0] += cz;
+                    nx[i1] += cx; ny[i1] += cy; nz[i1] += cz;
+                    nx[i2] += cx; ny[i2] += cy; nz[i2] += cz;
+                }
+            }
+            Vector3[] normals = new Vector3[v.Length];
+            for (int i = 0; i < v.Length; i++)
+            {
+                float len = (float)Math.Sqrt(nx[i] * nx[i] + ny[i] * ny[i] + nz[i] * nz[i]);
+                normals[i] = len > 1e-12f ? new Vector3(nx[i] / len, ny[i] / len, nz[i] / len) : new Vector3(0f, 0f, 0f);
+            }
+            _normals = normals;
+        }
+
+        public void RecalculateBounds()
+        {
+            ComputeBounds();
+        }
+
+        private void ComputeBounds()
+        {
+            if (_vertices.Length == 0)
+            {
+                _bounds = new Bounds(new Vector3(0f, 0f, 0f), new Vector3(0f, 0f, 0f));
+                _boundsSet = true;
+                return;
+            }
+            float minX = float.MaxValue, minY = float.MaxValue, minZ = float.MaxValue;
+            float maxX = float.MinValue, maxY = float.MinValue, maxZ = float.MinValue;
+            foreach (Vector3 p in _vertices)
+            {
+                if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+                if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+                if (p.z < minZ) minZ = p.z; if (p.z > maxZ) maxZ = p.z;
+            }
+            Vector3 center = new Vector3((minX + maxX) * 0.5f, (minY + maxY) * 0.5f, (minZ + maxZ) * 0.5f);
+            Vector3 size = new Vector3(maxX - minX, maxY - minY, maxZ - minZ);
+            _bounds = new Bounds(center, size);
+            _boundsSet = true;
+        }
+
+        /// <summary>Combine meshes (merged submeshes, instance matrices applied).</summary>
+        public void CombineMeshes(CombineInstance[] combine)
+        {
+            CombineMeshes(combine, true, true);
+        }
+
+        public void CombineMeshes(CombineInstance[] combine, bool mergeSubMeshes, bool useMatrices)
+        {
+            if (combine == null) throw new ArgumentNullException("combine");
+
+            List<Vector3> verts = new List<Vector3>();
+            List<Vector3> norms = new List<Vector3>();
+            List<Vector2> uvs = new List<Vector2>();
+            List<Color> cols = new List<Color>();
+            bool anyNormals = false, anyUv = false, anyColors = false;
+            List<List<int>> subs = new List<List<int>>();
+            if (mergeSubMeshes) subs.Add(new List<int>());
+
+            foreach (CombineInstance ci in combine)
+            {
+                Mesh m = ci.mesh;
+                if (m == null) continue;
+                int baseIndex = verts.Count;
+                Matrix4x4 xf = ci.transform;
+                bool apply = useMatrices && !IsZeroMatrix(xf);
+                Vector3[] mv = m._vertices;
+                for (int i = 0; i < mv.Length; i++)
+                    verts.Add(apply ? xf.MultiplyPoint3x4(mv[i]) : mv[i]);
+
+                Vector3[] mn = m._normals;
+                if (mn != null)
+                {
+                    anyNormals = true;
+                    for (int i = 0; i < mn.Length; i++)
+                        norms.Add(apply ? Normalized(xf.MultiplyVector(mn[i])) : mn[i]);
+                }
+                for (int i = norms.Count; i < verts.Count; i++) norms.Add(new Vector3(0f, 0f, 0f));
+
+                Vector2[] mu = m._uv;
+                if (mu != null) anyUv = true;
+                for (int i = 0; i < mv.Length; i++)
+                    uvs.Add(mu != null && i < mu.Length ? mu[i] : new Vector2(0f, 0f));
+
+                Color[] mc = m._colors;
+                if (mc != null) anyColors = true;
+                for (int i = 0; i < mv.Length; i++)
+                    cols.Add(mc != null && i < mc.Length ? mc[i] : new Color(1f, 1f, 1f, 1f));
+
+                int[] tris = m.GetTriangles(ci.subMeshIndex);
+                List<int> target;
+                if (mergeSubMeshes)
+                {
+                    target = subs[0];
+                }
+                else
+                {
+                    target = new List<int>();
+                    subs.Add(target);
+                }
+                for (int i = 0; i < tris.Length; i++) target.Add(tris[i] + baseIndex);
+            }
+
+            _vertices = verts.ToArray();
+            _normals = anyNormals ? norms.ToArray() : null;
+            _uv = anyUv ? uvs.ToArray() : null;
+            _colors = anyColors ? cols.ToArray() : null;
+            _submeshes.Clear();
+            foreach (List<int> s in subs) _submeshes.Add(s.ToArray());
+            if (_submeshes.Count == 0) _submeshes.Add(new int[0]);
+            _stripSources.Clear();
+            _boundsSet = false;
+        }
+
+        internal void CopyFrom(Mesh source)
+        {
+            _vertices = (Vector3[])source._vertices.Clone();
+            _normals = source._normals == null ? null : (Vector3[])source._normals.Clone();
+            _tangents = source._tangents == null ? null : (Vector4[])source._tangents.Clone();
+            _uv = source._uv == null ? null : (Vector2[])source._uv.Clone();
+            _uv1 = source._uv1 == null ? null : (Vector2[])source._uv1.Clone();
+            _uv2 = source._uv2 == null ? null : (Vector2[])source._uv2.Clone();
+            _colors = source._colors == null ? null : (Color[])source._colors.Clone();
+            _submeshes.Clear();
+            foreach (int[] s in source._submeshes) _submeshes.Add((int[])s.Clone());
+            _stripSources.Clear();
+            _boundsSet = false;
+        }
+
+        private int CheckSubmesh(int submesh)
+        {
+            if (submesh < 0 || submesh >= _submeshes.Count)
+                throw new ArgumentOutOfRangeException("submesh");
+            return submesh;
+        }
+
+        private static bool IsZeroMatrix(Matrix4x4 m)
+        {
+            // An unset CombineInstance.transform is all zeros; treat it as identity.
+            return m.m00 == 0f && m.m01 == 0f && m.m02 == 0f && m.m03 == 0f &&
+                   m.m10 == 0f && m.m11 == 0f && m.m12 == 0f && m.m13 == 0f &&
+                   m.m20 == 0f && m.m21 == 0f && m.m22 == 0f && m.m23 == 0f &&
+                   m.m30 == 0f && m.m31 == 0f && m.m32 == 0f && m.m33 == 0f;
+        }
+
+        private static Vector3 Normalized(Vector3 v)
+        {
+            float len = (float)Math.Sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+            return len > 1e-12f ? new Vector3(v.x / len, v.y / len, v.z / len) : v;
+        }
+    }
+
+    public struct CombineInstance
+    {
+        public Mesh mesh { get; set; }
+        public Matrix4x4 transform { get; set; }
+        public int subMeshIndex { get; set; }
+        public Vector4 lightmapScaleOffset { get; set; }
+    }
+
+    public enum MeshTopology
+    {
+        Triangles = 0,
+        Lines = 1,
+        LineStrip = 2,
+        Points = 3,
+        Quads = 4
+    }
+
+    public partial class MeshFilter : Component
+    {
+        private Mesh _shared;
+        private Mesh _instance;
+
+        public Mesh sharedMesh
+        {
+            get { return _shared; }
+            set { _shared = value; }
+        }
+
+        /// <summary>Instance mesh: cloned from the shared mesh on first access (Unity semantics).</summary>
+        public Mesh mesh
+        {
+            get
+            {
+                if (_instance == null)
+                {
+                    _instance = new Mesh();
+                    if (_shared != null) _instance.CopyFrom(_shared);
+                }
+                return _instance;
+            }
+            set { _instance = value; }
+        }
+    }
+
+    public partial class Renderer : Component
+    {
+        private bool _enabled = true;
+        private Material _shared;
+        private Material[] _sharedMaterials = new Material[0];
+        private Material _instance;
+        private bool _visible = true;
+
+        public Renderer()
+        {
+            castShadows = true;
+            lightmapIndex = -1;
+        }
+
+        public bool enabled
+        {
+            get { return _enabled; }
+            set { _enabled = value; }
+        }
+
+        public Material sharedMaterial
+        {
+            get { return _shared; }
+            set { _shared = value; }
+        }
+
+        public Material[] sharedMaterials
+        {
+            get { return _sharedMaterials; }
+            set { _sharedMaterials = value ?? new Material[0]; _shared = _sharedMaterials.Length > 0 ? _sharedMaterials[0] : _shared; }
+        }
+
+        /// <summary>Instance material: a copy of the shared material, created on first access.</summary>
+        public Material material
+        {
+            get
+            {
+                if (_instance == null && _shared != null) _instance = new Material(_shared);
+                return _instance;
+            }
+            set { _instance = value; }
+        }
+
+        public Material[] materials
+        {
+            get
+            {
+                Material[] result = new Material[_sharedMaterials.Length];
+                for (int i = 0; i < result.Length; i++) result[i] = _sharedMaterials[i] == null ? null : new Material(_sharedMaterials[i]);
+                return result;
+            }
+            set { sharedMaterials = value; }
+        }
+
+        public bool isVisible
+        {
+            get { return _visible; }
+            internal set { _visible = value; }
+        }
+
+        public bool castShadows { get; set; }
+
+        public bool receiveShadows { get; set; }
+
+        public int lightmapIndex { get; set; }
+
+        /// <summary>World-space bounds: the mesh's bounds around the transform position, or a point at the transform if no mesh.</summary>
+        public Bounds bounds
+        {
+            get
+            {
+                Mesh m = BoundsMesh();
+                Vector3 pos = transform.position;
+                if (m == null) return new Bounds(pos, new Vector3(0f, 0f, 0f));
+                Bounds local = m.bounds;
+                return new Bounds(new Vector3(pos.x + local.center.x, pos.y + local.center.y, pos.z + local.center.z), local.size);
+            }
+        }
+
+        /// <summary>Mesh whose bounds describe this renderer (overridden by MeshRenderer / SkinnedMeshRenderer).</summary>
+        internal virtual Mesh BoundsMesh()
+        {
+            return null;
+        }
+    }
+
+    public partial class MeshRenderer : Renderer
+    {
+        internal override Mesh BoundsMesh()
+        {
+            MeshFilter filter = GetComponent<MeshFilter>();
+            return filter == null ? null : filter.sharedMesh;
+        }
+    }
+
+    public partial class SkinnedMeshRenderer : Renderer
+    {
+        private Mesh _sharedMesh;
+
+        public Mesh sharedMesh
+        {
+            get { return _sharedMesh; }
+            set { _sharedMesh = value; }
+        }
+
+        /// <summary>Copies the current (rest-pose) shared mesh into target. No skinning is applied in M2.</summary>
+        public void BakeMesh(Mesh target)
+        {
+            if (target == null) throw new ArgumentNullException("target");
+            if (_sharedMesh != null) target.CopyFrom(_sharedMesh);
+        }
+
+        internal override Mesh BoundsMesh()
+        {
+            return _sharedMesh;
+        }
+    }
+
+    public partial class LineRenderer : Renderer
+    {
+        private readonly List<Vector3> _positions = new List<Vector3>();
+
+        public int positionCount
+        {
+            get { return _positions.Count; }
+            set
+            {
+                if (value < 0) throw new ArgumentOutOfRangeException("value");
+                while (_positions.Count < value) _positions.Add(new Vector3(0f, 0f, 0f));
+                if (_positions.Count > value) _positions.RemoveRange(value, _positions.Count - value);
+            }
+        }
+
+        public bool useWorldSpace { get; set; }
+
+        public float startWidth { get; set; }
+
+        public float endWidth { get; set; }
+
+        public Color startColor { get; set; }
+
+        public Color endColor { get; set; }
+
+        public void SetVertexCount(int count)
+        {
+            positionCount = count;
+        }
+
+        public void SetPosition(int index, Vector3 position)
+        {
+            if (index < 0) throw new ArgumentOutOfRangeException("index");
+            if (index >= _positions.Count) positionCount = index + 1;
+            _positions[index] = position;
+        }
+
+        public Vector3 GetPosition(int index)
+        {
+            return _positions[index];
+        }
+
+        public void SetWidth(float start, float end)
+        {
+            startWidth = start;
+            endWidth = end;
+        }
+
+        public void SetColors(Color start, Color end)
+        {
+            startColor = start;
+            endColor = end;
+        }
+    }
+}

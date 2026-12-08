@@ -1,0 +1,644 @@
+# Unity `.unity3d` container format: clean-room specification
+
+Status: working specification for milestone M0 (container parser) in
+`roadmap.md`. Covers the bundle container only. The serialized-file layer
+(M1) is a placeholder at the end.
+
+## 0. Clean-room statement and conventions
+
+This document was written from observed byte layouts and from reading public
+prose descriptions of the format. It contains no code copied from any
+project. Reference projects are listed in section 11 for cross-checking only.
+Do not paste code from them into this repository. Check each project's
+license before quoting anything from it.
+
+Conventions used below:
+
+- `u8`, `u16`, `u32`, `u64`: unsigned integers. `i32`, `i64`: signed two's
+  complement integers.
+- `BE` / `LE`: big-endian / little-endian byte order.
+- `C-string`: a sequence of non-zero bytes followed by one `0x00` terminator.
+  The terminator is counted in the byte length of the field.
+- `[verify]`: a point this spec has not yet confirmed against real sample
+  bundles. Every `[verify]` item needs a sample-backed test before it is
+  treated as settled.
+- All offsets are byte offsets from the start of the file unless stated
+  otherwise.
+
+### Endianness summary
+
+| Field | Byte order |
+|---|---|
+| Legacy header fields (section 2) | BE |
+| UnityFS header fields (section 3) | BE |
+| BlocksInfo and directory fields (section 4) | BE |
+| Per-block flags (section 4.2) | BE |
+| Legacy UnityWeb 8-byte uncompressed-size field (section 2.4) | **LE** |
+| LZMA property dictionary size (inside the 5-byte properties) | **LE** |
+| LZ4 / LZ4HC block internals | Defined by the LZ4 block format (little-endian internals; the container does not reorder them) |
+
+The LE exceptions are easy to miss. Treat them as a checklist when writing
+the reader.
+
+---
+
+## 1. Overview and signature dispatch
+
+### 1.1 Signatures
+
+Each bundle begins with a null-terminated ASCII signature:
+
+| Signature | Meaning |
+|---|---|
+| `UnityWeb` | Web-player bundle. Payload is compressed (LZMA in legacy layout). |
+| `UnityRaw` | Web-player bundle. Payload is uncompressed in legacy layout. |
+| `UnityFS` | Modern bundle, block-based, multiple compression types. |
+
+The signature is a C-string, so it is `8 + 1` bytes for `UnityWeb`, `8 + 1`
+for `UnityRaw`, and `7 + 1` for `UnityFS`. Read it as a C-string, not as a
+fixed-width field. Anything that does not match one of these three names is
+rejected.
+
+### 1.2 Version dispatch
+
+The dispatch rules are evaluated in this order:
+
+1. If the signature is `UnityFS`, use the **UnityFS layout** (section 3),
+   whatever the version field says.
+2. Otherwise, if the version field is **>= 6** (signature `UnityWeb` or
+   `UnityRaw`), use the **UnityFS layout**.
+3. Otherwise (signature `UnityWeb` or `UnityRaw`, version **1 to 5**), use the
+   **Legacy layout** (section 2).
+
+Other version values (0, or anything above the highest value a reader has
+been tested against) should produce a clear "unsupported version" error. Do
+not guess a layout.
+
+The version field sits right after the signature in both layouts, so a reader
+can read the signature, then the version, before choosing a path.
+
+### 1.3 Decision summary
+
+```
+signature == "UnityFS"                        -> UnityFS layout
+signature in {"UnityWeb","UnityRaw"}:
+    version >= 6                              -> UnityFS layout
+    1 <= version <= 5                         -> Legacy layout
+otherwise                                     -> reject
+```
+
+---
+
+## 2. Legacy layout: `UnityWeb` / `UnityRaw`, versions 1 to 5
+
+### 2.1 Header field order
+
+Fields appear in this exact order. Fields marked "(v>=N)" are present only
+when the version is at least N.
+
+| # | Field | Type | Notes |
+|---|---|---|---|
+| 1 | signature | C-string | `UnityWeb` or `UnityRaw` |
+| 2 | version | u32 BE | 1..5 for this layout |
+| 3 | unityVersion | C-string | Engine version string, e.g. `3.x.x` |
+| 4 | unityRevision | C-string | Build revision, e.g. `3.5.0f5` |
+| 5 | hash | 16 bytes (v>=4) | Content hash. Not needed to decode. |
+| 6 | crc | u32 BE (v>=4) | Checksum. Its covered range is not defined here. Informational. |
+| 7 | minimumStreamedBytes | u32 BE | Streaming hint for the runtime. |
+| 8 | headerSize | u32 BE | Byte offset at which the payload begins. |
+| 9 | numberOfLevelsToDownloadBeforeStreaming | u32 BE | Streaming hint. |
+| 10 | levelCount | i32 BE | Number of level entries that follow. Negative is invalid. |
+| 11 | levels | `levelCount` x (compressedSize u32 BE, uncompressedSize u32 BE) | Level size table (section 2.2). |
+| 12 | completeFileSize | u32 BE (v>=2) | Total size of the complete file. |
+| 13 | fileInfoHeaderSize | u32 BE (v>=3) | Size of the uncompressed directory header (section 2.5). |
+
+After the last field, the reader seeks to `headerSize`. Bytes between the end
+of the header and `headerSize` are padding and are not used.
+
+Fixed-size portion sizes, for sanity checks:
+
+- Version 1: header ends after `levels` (no completeFileSize, no
+  fileInfoHeaderSize, no hash/crc).
+- Version 2: header adds completeFileSize (4 bytes).
+- Version 3..5: header adds fileInfoHeaderSize (4 bytes); version >= 4 also
+  adds 20 bytes (hash + crc) before minimumStreamedBytes.
+
+### 2.2 Level size table
+
+`levelCount` pairs of `(compressedSize, uncompressedSize)` are read in order,
+8 bytes per entry. The sizes describe the level segments that make up the
+payload. How the segments map onto the payload stream is `[verify]`. The
+working assumption is that the sums of the sizes describe the payload's
+compressed and uncompressed totals, and that the reader uses those totals to
+check the decompressed length. Confirm on real `UnityWeb` samples with more
+than one level before relying on per-level boundaries.
+
+Validation:
+
+- `levelCount` must be in a plausible range (reject values that would make the
+  table extend past `headerSize`).
+- The header table must not extend past `headerSize`.
+- `headerSize` must be `<=` the file length.
+
+### 2.3 Payload
+
+Payload begins at `headerSize`.
+
+- **UnityRaw**: the payload is a plain byte stream. It holds the directory
+  header followed by file data.
+- **UnityWeb**: the payload is a single LZMA stream. It must be decompressed
+  before any directory or file access (section 2.4).
+
+### 2.4 UnityWeb LZMA stream header
+
+A `UnityWeb` payload starts with a **13-byte header** that is not the same as
+the UnityFS LZMA block format:
+
+| Offset in payload | Size | Field | Byte order |
+|---|---|---|---|
+| 0 | 5 | LZMA properties (lc/lp/pb byte + 4-byte dictionary size) | Dictionary size is LE |
+| 5 | 8 | Uncompressed size | **LE** |
+| 13 | rest | Raw LZMA-compressed stream | n/a |
+
+Decoding:
+
+1. Read the 5 property bytes and configure the LZMA decoder.
+2. Read the 8-byte little-endian uncompressed size. Treat `0xFFFF_FFFF_FFFF_FFFF`
+   as "size unknown" and decode until the stream's end marker.
+3. Decode the rest of the payload as a raw LZMA stream.
+4. Check the decoded length against the uncompressed total from the level
+   table (section 2.2). A mismatch means a corrupt file or a wrong assumption
+   about the level table. `[verify]`
+
+Note the contrast with section 4.4: UnityWeb carries the 8-byte size in its
+own stream header, and UnityFS does not.
+
+### 2.5 Decompressed directory table (legacy)
+
+Once the payload is decompressed (or read as-is for `UnityRaw`), the start of
+the stream holds the directory:
+
+| Field | Type | Notes |
+|---|---|---|
+| nodeCount | i32 BE | Number of file entries. Negative is invalid. |
+| nodes | `nodeCount` entries | See below. |
+
+Each node entry:
+
+| Field | Type | Notes |
+|---|---|---|
+| path | C-string | UTF-8 in principle. ASCII in practice. |
+| offset | u32 BE | Relative to the **start of the decompressed stream**. |
+| size | u32 BE | Length of the file's bytes. |
+
+Version differences:
+
+- **Version 1 and 2**: there is no fileInfoHeaderSize field. The directory is
+  read from the start of the decompressed stream, and the reader works out the
+  directory's extent by walking the nodes. `[verify]`
+- **Version 3 and up**: `fileInfoHeaderSize` gives the size of the directory
+  header. File data begins after it. Use the field to bound the directory
+  walk and to validate that offsets do not point inside the directory. `[verify]`
+
+Validation for every node:
+
+- `offset + size <= decompressedLength`, using 64-bit arithmetic.
+- `offset >= fileInfoHeaderSize` for v3+ (file data must not overlap the
+  directory). `[verify]`
+- The path must be terminated before the end of the stream.
+
+### 2.6 Path handling
+
+Paths come from the bundle and are untrusted. Before a consumer uses a path to
+write a file, it must:
+
+- reject absolute paths (leading `/` or a drive letter);
+- reject any component equal to `..`;
+- reject embedded NUL bytes (impossible for a C-string, but check it anyway);
+- normalize separators to `/`;
+- decide what to do with duplicate paths (report it; do not silently
+  overwrite).
+
+The container reader returns the raw path. Sanitization belongs to the
+extraction layer, but the container reader must never write files itself.
+
+---
+
+## 3. UnityFS layout (and `UnityWeb`/`UnityRaw` version >= 6)
+
+### 3.1 Header
+
+| # | Field | Type | Notes |
+|---|---|---|---|
+| 1 | signature | C-string | `UnityFS`, or `UnityWeb`/`UnityRaw` with version >= 6 |
+| 2 | version | u32 BE | 6, 7, and later |
+| 3 | unityVersion | C-string | |
+| 4 | unityRevision | C-string | |
+| 5 | size | i64 BE | Total bundle size in bytes. Should equal the file length. |
+| 6 | compressedBlocksInfoSize | u32 BE | Size of the compressed BlocksInfo on disk. |
+| 7 | uncompressedBlocksInfoSize | u32 BE | Size of the BlocksInfo after decompression. |
+| 8 | flags | u32 BE | ArchiveFlags (section 3.2). |
+
+The fixed-width fields after the two C-strings take 8 + 4 + 4 + 4 = 20
+bytes. The reader locates the header end by summing the string lengths
+(including their NUL terminators) plus those 20 bytes.
+
+Validation:
+
+- `size` equals the file length. Reject a mismatch, or accept it only with an
+  explicit "truncated/extended file" warning.
+- `compressedBlocksInfoSize` and `uncompressedBlocksInfoSize` are positive
+  (or zero only when the blocks info is absent, which this spec does not
+  cover).
+- With no compression, `compressedBlocksInfoSize == uncompressedBlocksInfoSize`.
+
+### 3.2 ArchiveFlags bitmask
+
+| Mask | Name | Meaning |
+|---|---|---|
+| `0x3F` | CompressionTypeMask | Compression of the **BlocksInfo** blob: 0 = None, 1 = LZMA, 2 = LZ4, 3 = LZ4HC, 4 = LZHAM (unsupported). Values 5..63 are reserved. |
+| `0x40` | BlocksAndDirectoryInfoCombined | The directory table lives inside the decompressed BlocksInfo stream (section 4.3). |
+| `0x80` | BlocksInfoAtTheEnd | BlocksInfo is at the end of the file, not right after the header. |
+| `0x100` | OldWebPluginCompatibility | Set on bundles built with web-plugin compatibility. See section 3.5. |
+| `0x200` | BlockInfoNeedPaddingAtStart | Data blocks start on a 16-byte boundary after BlocksInfo. See section 3.4. |
+
+Flag handling:
+
+- Compression is read from the low 6 bits only. `flags & 0x3F`.
+- Unknown bits outside the masks above should be logged and ignored, not
+  rejected, unless they change the layout you have implemented.
+- LZHAM (`4`) is recognized and rejected with an "unsupported compression"
+  error.
+
+### 3.3 Where BlocksInfo and the data blocks sit
+
+Let `H` be the header end: the offset just after the `flags` field.
+
+Some layout rules depend on the version. This spec states the common rules
+and marks the ones that still need sample confirmation.
+
+**Case A: `BlocksInfoAtTheEnd` (0x80) set.**
+
+- BlocksInfo occupies `[size - compressedBlocksInfoSize, size)`. The reader
+  seeks to that offset to read it.
+- Data blocks start right after the header. Round up to 16 bytes if
+  `version >= 7` or `0x200` is set. `[verify]`
+- The data blocks then run contiguously until `size - compressedBlocksInfoSize`.
+
+**Case B: `BlocksInfoAtTheEnd` (0x80) clear.**
+
+- BlocksInfo starts at `H`. For `version >= 7`, round `H` up to a 16-byte
+  boundary first. `[verify]`
+- Data blocks begin right after BlocksInfo. If `0x200` is set, round that
+  position up to 16 bytes. `[verify]`
+- Blocks run contiguously to the end of the file.
+
+Summary table:
+
+| Case | BlocksInfo at | Data blocks start | 16-byte alignment (v>=7 / 0x200) |
+|---|---|---|---|
+| 0x80 set | `size - compressedBlocksInfoSize` | `H` | v>=7 or 0x200 rounds `H` up `[verify]` |
+| 0x80 clear | `H` (v>=7: aligned) | after BlocksInfo | 0x200 rounds the data start up `[verify]` |
+
+The alignment rule is the most error-prone part of the container. Write tests
+for both cases, for v6 and v7, and for flags with and without `0x200`, before
+trusting any offset.
+
+### 3.4 BlockInfoNeedPaddingAtStart (0x200)
+
+When `0x200` is set, the reader aligns the start of the data blocks to a
+16-byte boundary after BlocksInfo (in Case B) or after the header (in Case
+A). Padding bytes are skipped, not read. `[verify]` against samples that set
+the flag, because the exact padding rule is not fully confirmed.
+
+### 3.5 OldWebPluginCompatibility (0x100)
+
+This flag marks bundles produced in the compatibility mode the old web player
+used. The reader should accept it and log it. The spec does not assume any
+layout change from it, because none has been confirmed from the samples.
+`[verify]`. If a sample sets 0x100 and fails to parse under the rules above,
+record the sample and the observed offsets in this section.
+
+### 3.6 Reading BlocksInfo
+
+1. Seek to the BlocksInfo offset (section 3.3).
+2. Read `compressedBlocksInfoSize` bytes.
+3. Decompress them with the codec in `flags & 0x3F` (section 4.4). The result
+   must be exactly `uncompressedBlocksInfoSize` bytes. Anything else is an
+   error.
+4. Parse the decompressed bytes as described in section 4.
+
+BlocksInfo itself is always decoded as a single chunk. The storage blocks it
+describes are decoded separately (section 5).
+
+---
+
+## 4. BlocksInfo structure
+
+### 4.1 Layout (after decompression)
+
+| Field | Type | Notes |
+|---|---|---|
+| uncompressedDataHash | 16 bytes | Hash of the uncompressed data. Not required to decode. |
+| blockCount | i32 BE | Number of storage blocks. Negative is invalid. |
+| blocks | `blockCount` x 10 bytes | See 4.2. |
+| nodeCount | i32 BE | Number of directory nodes. Negative is invalid. |
+| nodes | `nodeCount` entries | See 4.3. |
+
+The directory (nodes) is part of the same decompressed stream when
+`BlocksAndDirectoryInfoCombined` (0x40) is set. This spec assumes that setting
+for the layout above. For bundles where 0x40 is clear, the directory may be
+stored separately; that case is not yet specified (`[verify]` on samples).
+
+### 4.2 Storage block entry (10 bytes, all BE)
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 4 | uncompressedSize | Decoded size of this block, u32 BE. |
+| 4 | 4 | compressedSize | On-disk size of this block, u32 BE. |
+| 8 | 2 | flags | u16 BE. |
+
+Flags of a storage block:
+
+| Mask | Meaning |
+|---|---|
+| `0x003F` | Compression type of this block: same codes as section 3.2 (0 = None, 1 = LZMA, 2 = LZ4, 3 = LZ4HC, 4 = LZHAM unsupported). |
+| `0x0040` | Streamed-data block marker. Informational for this spec. |
+| other bits | Reserved. Log and ignore. |
+
+Each block may use a different codec, so decoding must look at each block's
+own flags, not the archive-level flags. Only BlocksInfo uses the archive-level
+compression code.
+
+### 4.3 Directory node entry
+
+| Field | Type | Notes |
+|---|---|---|
+| offset | i64 BE | Logical offset in the **concatenated decompressed block stream** (section 5.3). |
+| size | i64 BE | Length of the node's data in bytes. |
+| flags | u32 BE | Node flags (below). |
+| path | C-string | Node path, as sanitized per section 2.6. |
+
+Node flags seen in practice:
+
+| Mask | Meaning |
+|---|---|
+| `0x04` | Node is a serialized (SerializedFile) asset file. `[verify]` against samples. |
+| other bits | Not interpreted by this spec. |
+
+Node entries are variable-length because of the path. Read the fixed 20 bytes
+(offset, size, flags), then the path up to its NUL.
+
+### 4.4 Compression of BlocksInfo
+
+BlocksInfo is compressed with the archive-level codec (`flags & 0x3F`). Its
+compressed bytes are:
+
+- LZMA: the **UnityFS LZMA form** from section 5.1 (5-byte properties, then the
+  raw LZMA stream, no size field).
+- LZ4 / LZ4HC: the LZ4 block format (section 5.2), decoded with
+  `compressedBlocksInfoSize` in and `uncompressedBlocksInfoSize` out.
+- None: the bytes are stored as-is.
+
+Note that BlocksInfo's LZMA uses the UnityFS form, not the legacy 13-byte
+UnityWeb header in section 2.4.
+
+---
+
+## 5. Storage block decompression
+
+### 5.1 LZMA (UnityFS form)
+
+A UnityFS LZMA block (both in BlocksInfo and in data blocks) is:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 5 | LZMA properties (lc/lp/pb byte + 4-byte dictionary size, LE) |
+| 5 | rest | Raw LZMA-compressed stream |
+
+**There is no 8-byte uncompressed-size field.** The decoder gets the decoded
+length from the storage block table: `uncompressedSize` for a data block, or
+`uncompressedBlocksInfoSize` for BlocksInfo. Decode until that many bytes are
+produced. Then check that the input is consumed correctly (an end marker, or
+exactly the input length, depending on the encoder). Do not read an 8-byte
+size from the stream: that is the legacy UnityWeb form (section 2.4), and
+reading it here consumes real compressed data.
+
+### 5.2 LZ4 and LZ4HC
+
+LZ4 and LZ4HC blocks use the **LZ4 block format** (not the frame format).
+Decoders are given `compressedSize` and `uncompressedSize` from the table.
+LZ4HC differs only in how it was compressed; decoding is the same. Validate
+that the decoded length equals `uncompressedSize`.
+
+### 5.3 Multi-block files and the logical stream
+
+Data blocks decode in table order, and their outputs concatenate into one
+**logical stream**:
+
+```
+logical offset 0                                   logical end = sum(uncompressedSize)
+|-- block 0 --|-- block 1 --|-- block 2 --|-- ... --|
+```
+
+Prefix sums give each block's logical start:
+`start[i] = sum(uncompressedSize[0..i-1])`.
+
+A directory node's `(offset, size)` is a range in this logical stream. It
+may:
+
+- sit inside one block;
+- start in one block and end in the next, or span several blocks;
+- start exactly at a block boundary.
+
+To read a node's bytes: locate the block that contains `offset` (binary search
+on the prefix sums), then copy bytes from that block, continuing into the
+following blocks until `size` bytes are gathered. Decode each block at most
+once and cache the result if a large node touches it several times.
+
+Validation:
+
+- The sum of all `uncompressedSize` values equals the logical length the
+  directory expects. Reject the file on mismatch.
+- `offset >= 0`, `size >= 0`, and `offset + size <= logicalLength`. Compute
+  the sum with overflow checks (64-bit).
+- A zero-length node is valid and reads as empty.
+
+### 5.4 Block-level validation
+
+- `compressedSize` and `uncompressedSize` are checked against the file for
+  data blocks: the block's on-disk range must stay inside the file.
+- For codec None, `compressedSize == uncompressedSize`.
+- Robustness recommendation (not a format rule): if a block's
+  `compressedSize == uncompressedSize` and its codec is not None, the reader
+  should try the declared codec first, and only treat the block as raw if
+  decoding fails and the raw bytes match the expected size. `[verify]` how
+  often this case occurs.
+
+---
+
+## 6. Reader algorithm (M0 summary)
+
+1. Read the signature (C-string) and version (u32 BE).
+2. Pick the layout (section 1.2).
+3. Legacy layout: parse section 2; for `UnityWeb`, decode the 13-byte header
+   and LZMA payload; parse the directory (section 2.5); validate and emit
+   entries.
+4. UnityFS layout: parse section 3.1; compute the BlocksInfo location
+   (section 3.3); read and decode BlocksInfo (section 3.6); parse section 4;
+   build the logical-stream prefix sums (section 5.3); validate; emit entries.
+5. For extraction: read each node's bytes from the logical stream (section 5.3),
+   sanitize the path (section 2.6), and write only inside the chosen output
+   directory.
+
+The container reader should be usable on its own, with no game or engine
+code. Its output is a list of `(path, flags, bytes-reader)` entries, plus the
+header metadata.
+
+---
+
+## 7. Edge cases and error policy
+
+| Case | Policy |
+|---|---|
+| Unknown signature | Reject. |
+| Version 0, or unknown high version | Reject with "unsupported version". |
+| `size` field differs from file length | Reject, or accept with a warning if the caller opts in. |
+| Negative counts (`levelCount`, `blockCount`, `nodeCount`) | Reject. |
+| Table runs past its container | Reject. |
+| Compression code 4 (LZHAM) | Reject with "unsupported compression". |
+| Compression code 5..63 | Reject with "unknown compression". |
+| Decoded length mismatch | Reject. Do not return partial data as valid. |
+| Node range past logical end | Reject that node; report it; keep other nodes readable if the directory itself is sound. |
+| Duplicate paths | Report. Do not silently overwrite. |
+| Path traversal (`..`, absolute) | Sanitize at extraction, never at read time. |
+| Zero-size block or node | Valid. Yields empty data. |
+| Unknown flag bits | Log and ignore. |
+| Padding bytes between header and data | Skip; do not read them as data. |
+
+---
+
+## 8. Contents of a typical bundle
+
+These are working expectations, not guarantees.
+
+- `mainData`: the main serialized scene and asset data for the web build.
+- `sharedAssets0.asset`: assets shared between scenes.
+- Managed (Mono) assemblies: the game's C# DLLs, when built with Mono.
+- Streamed levels (`level0`, `level1`, ...): delivered as separate
+  `.unity3d` downloads and loaded on demand.
+
+The directory listing (section 2.5 or 4.3) is the source of truth for a given
+bundle. Do not infer contents from these names alone.
+
+---
+
+## 9. Serialized side (M1 placeholder)
+
+Nodes flagged as serialized files (`0x04`, `[verify]`) hold Unity's
+SerializedFile format. This is out of scope for M0. For M1 the open items are:
+
+- Versioned serialized files with type trees. Object tables map object IDs to
+  typed objects (meshes, textures, audio, MonoBehaviour scripts).
+- Some older engine versions write files without full type trees in some
+  places. Confirm which versions omit type trees, and how the reference
+  projects handle the missing information.
+- The most complete per-version type database available is in AssetRipper.
+  Use it for cross-checking, not as code to copy.
+
+---
+
+## 9a. Per-version runtime routing
+
+UFunPlayer (mtdcmz, GPL-3; behavioral reference only, no code or binaries used)
+ships one original `webplayer_win.dll` per Unity major release in its
+`Runtime` folder and picks one from the bundle header's `unityVersion` string
+(for example `3.5.7f6`) before loading. That is evidence that web content is
+**not** forward-compatible across majors. A clean-room player has to route the
+same way, but it routes to its own parsers and shim profiles, not to a
+proprietary runtime.
+
+Routing key: parse `unityRevision` (the legacy `unityVersion` field is a `N.x.x` placeholder; verified) as `major.minor.patch<type><n>`. If it is
+missing or unparsable (some v1/v2 legacy headers), fall back to the
+SerializedFile metadata `unityVersion` (format v7+). After that, fall back to
+the SerializedFile format version.
+
+| Bundle era | Container | Typical SerializedFile format | Mono profile | Shim profile |
+|---|---|---|---|---|
+| 2.x (2.5–2.6) | `UnityWeb` v1–v2 | 6–8 | .NET 2.0 subset (`mscorlib` 2.0) | `unity2` |
+| 3.0–3.5 | `UnityWeb`/`UnityRaw` v2–v3 | 8–9 | .NET 2.0/3.5 (`mscorlib` 2.0) | `unity3` |
+| 4.0–4.7 | `UnityWeb`/`UnityRaw` v3 | 9–15 | .NET 2.0/3.5 | `unity4` |
+| 5.0–5.3 (last web player era) | `UnityWeb` v3 or `UnityFS` v6 | 14–17 | .NET 3.5 | `unity5` |
+
+These ranges are `[verify]` against real samples (section 10). What routing
+decides:
+
+1. Which container reader to use. This is decided by the signature and the
+   version (M0, already implemented).
+2. How the SerializedFile header and type metadata are parsed. This is decided
+   by the format version, not the Unity version (M1).
+3. Which `UnityEngine` shim API surface is exposed to the game's assemblies
+   (M2). API members were added, removed, or changed behavior between majors.
+   Examples: `GUITexture`/`GUIText` were deprecated in 5.x, `Application.LoadLevel`
+   gained async variants, and `Object` null semantics stayed the same. The
+   `uwp api-audit` output per bundle feeds this decision.
+4. Quirks that only apply from a given version onward, behind explicit version
+   predicates. Do not sniff heuristically.
+
+Unknown or future versions route to the nearest lower known profile and log a
+warning.
+
+## 10. Open questions and verification plan
+
+**Settled by real samples (2026-12-07; 2.6.1f3, 3.4.1f5, 4.1.2f1, 4.3.4f1):**
+
+- Q1: a legacy `UnityWeb` payload is **one** LZMA stream (13-byte alone header) for the whole file. The level table entries are **cumulative** `(compressedEnd, uncompressedEnd)` checkpoints relative to the payload start, and the last entry equals the full stream. Do not sum them. Confirmed on angry-bots (4 levels) and lego (26 levels).
+- Q2 (v2/v3): directory offsets are absolute in the decompressed stream. The first file starts right after the directory (v3: at `fileInfoHeaderSize`). Entries may be 4-byte aligned.
+- Legacy header `unityVersion` is a placeholder (`2.x.x`/`3.x.x`). Route on `unityRevision` (§9a). SerializedFile v6 has no version string.
+- SerializedFile < 13: the object record's `typeId` is the **class id** (scripts use negative ids, e.g. -1, -14), not a type-table index. v<9 metadata sits at `fileSize - metadataSize`, with the endian byte first.
+- Childless non-primitive TypeTree nodes (empty `GameManager`/`LevelGameManager` roots) occur and must be read as empty structs.
+- Q3–Q8 are still open: no UnityFS or flagged samples yet.
+
+Each item is tied to a sample bundle.
+
+1. **Legacy level-to-payload mapping (section 2.2):** Does the level table
+   describe one LZMA stream or several segments? Check on a multi-level
+   `UnityWeb` sample.
+2. **Legacy directory offsets (section 2.5):** For v3+, confirm that offsets are
+   absolute in the decompressed stream and never fall inside the
+   fileInfoHeaderSize region.
+3. **v6/v7 alignment rules (section 3.3):** Test all four combinations of
+   version (6, 7) and flag (0x80, 0x200).
+4. **BlockInfoNeedPaddingAtStart (section 3.4):** Find a sample with 0x200 set
+   and confirm the padding.
+5. **OldWebPluginCompatibility (section 3.5):** Find a sample with 0x100 set
+   and record its layout.
+6. **Node flag 0x04 (section 4.3):** Confirm that it marks serialized files
+   across samples.
+7. **Directory without 0x40 (section 4.1):** Find a sample with 0x40 clear and
+   document where the directory lives.
+8. **Raw blocks with a compressing codec (section 5.4):** Measure how often it
+   happens.
+
+Sample list needed from the maintainer, per the roadmap: at least 3 real
+bundles from different Unity versions. Name the expected versions and signatures
+for each.
+
+---
+
+## 11. References
+
+These projects were read to cross-check this spec. No code was copied. Check
+each project's license before quoting it.
+
+- **AssetStudio**: C# asset extractor. Its bundle reader is the usual
+  reference for the UnityFS header and BlocksInfo handling.
+- **AssetRipper**: Asset extraction and conversion tool. Its per-version type
+  database is the reference for section 9.
+- **quickbms**: Generic extractor with a `unity3d_webplayer.bms` script. It
+  covers the legacy `UnityWeb` / `UnityRaw` path.
+- **UnityPackFF**: Unity package and bundle format notes.
+- **OpenFusion**: Format research notes for Unity bundles.
+
+When a reference and a sample disagree, the sample wins. Record the
+disagreement in section 10.

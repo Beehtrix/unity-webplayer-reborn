@@ -1,0 +1,914 @@
+#nullable enable
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using Uwp.Formats.Bundle;
+using Uwp.Formats.Serialized;
+using Uwp.Runtime.Hosting;
+using FA = Uwp.Formats.Assets;
+using UE = UnityEngine;
+
+namespace Uwp.Runtime.Player;
+
+/// <summary>Global manager data read from the bundle's TagManager and InputManager (mainData).</summary>
+public sealed record GlobalManagers(
+    IReadOnlyList<string> Tags,
+    IReadOnlyList<string> Layers,
+    IReadOnlyList<UE.InputAxisDefinition> InputAxes);
+
+/// <summary>
+/// Turns a bundle's SerializedFiles into live shim objects. Object creation is lazy and cached per (file, pathId):
+/// every object is registered in the cache before its references are bound, so cycles and cross-file PPtrs resolve
+/// to the same instance.
+/// <para>
+/// Lifecycle: nothing here calls Awake/OnEnable/Start. Components are attached by writing the shim's internal
+/// <c>m_GameObject</c>/<c>m_Components</c> fields directly (not AddComponent, which would call
+/// <c>Lifecycle.Attached</c>), and <c>Behaviour.m_Enabled</c> is written as a field for the same reason. The player
+/// loop wakes the returned behaviours.
+/// </para>
+/// </summary>
+public sealed class SceneLoader : ISceneLoader, IObjectResolver
+{
+    private const int ClassGameObject = FA.ClassId.GameObject;
+    private const int ClassTransform = FA.ClassId.Transform;
+    private const int ClassRectTransform = 224;
+    private const int ClassMonoBehaviour = FA.ClassId.MonoBehaviour;
+    private const int ClassMonoScript = FA.ClassId.MonoScript;
+    private const int ClassTagManager = 78;
+    private const int ClassInputManager = 13;
+
+    // Built-in tag table indexed by GameObject.m_Tag. Index 5 = "MainCamera" is confirmed by real bundles (Main Camera
+    // carries 5 in angry-bots, lego and tropical-skiing); the slots 4 and 6-7 are inferred and custom tags follow.
+    private static readonly string[] s_builtinTags =
+        { "Untagged", "Respawn", "Finish", "EditorOnly", "Untagged", "MainCamera", "Player", "GameController" };
+
+    private readonly IFieldHydrator _hydrator;
+    private readonly Action<string>? _log;
+    private readonly GameAssemblyLoadContext _alc;
+    private readonly List<SerializedFile> _files = new();
+    private readonly Dictionary<string, SerializedFile> _filesByKey = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SerializedFile> _filesByBase = new(StringComparer.Ordinal);
+    private readonly Dictionary<(SerializedFile, long), UE.Object> _objects = new();
+    private readonly List<string> _warnings = new();
+    private readonly HashSet<string> _warnedKeys = new(StringComparer.Ordinal);
+    private readonly List<string> _tags = new();
+    private Dictionary<string, List<Type>>? _typeIndex;
+    private readonly List<string> _typeLoadErrors = new();
+
+    /// <summary>MonoBehaviours skipped because their script type was not found in the game assemblies.</summary>
+    public int ScriptNotFoundCount { get; private set; }
+
+    /// <summary>Every warning emitted so far, in order.</summary>
+    public IReadOnlyList<string> Warnings => _warnings;
+
+    /// <summary>Parsed SerializedFiles, in bundle order.</summary>
+    public IReadOnlyList<SerializedFile> Files => _files;
+
+    /// <summary>Number of contiguous levels starting at mainData (index 0) and levelN (index N).</summary>
+    public int LevelCount { get; }
+
+    /// <summary>Creates a loader over a bundle. A context is created from the bundle entries when <paramref name="alc"/> is null.</summary>
+    public SceneLoader(BundleFile bundle, GameAssemblyLoadContext? alc, IFieldHydrator hydrator, Action<string>? log)
+        : this(ReadEntries(bundle), alc, hydrator, log)
+    {
+    }
+
+    /// <summary>Creates a loader over in-memory bundle entries (name, bytes).</summary>
+    public SceneLoader(IReadOnlyList<(string name, byte[] data)> entries, GameAssemblyLoadContext? alc,
+        IFieldHydrator hydrator, Action<string>? log)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+        _hydrator = hydrator ?? throw new ArgumentNullException(nameof(hydrator));
+        _log = log;
+
+        foreach ((string name, byte[] data) in entries)
+        {
+            if (data.Length >= 2 && data[0] == (byte)'M' && data[1] == (byte)'Z')
+            {
+                continue; // managed assembly, not a SerializedFile
+            }
+
+            SerializedFile file;
+            try
+            {
+                file = SerializedFile.Parse(data, name);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                _log?.Invoke($"skipped bundle entry '{name}': not a SerializedFile ({ex.GetType().Name})");
+                continue;
+            }
+
+            _files.Add(file);
+            string key = NormalizeKey(name);
+            _filesByKey.TryAdd(key, file);
+            _filesByBase.TryAdd(BaseKey(key), file);
+        }
+
+        _alc = alc ?? new GameAssemblyLoadContext(entries);
+        _tags = ReadTagNames();
+
+        int levels = 0;
+        while (FindFile(levels == 0 ? "mainData" : "level" + levels) is not null)
+        {
+            levels++;
+        }
+
+        LevelCount = levels;
+    }
+
+    // ---- ISceneLoader ----------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Loads one level. Index 0 is mainData (global managers apply first and the level-0 scene is returned); index N
+    /// is the file named levelN. Returned behaviours are in file order and have not received lifecycle calls.
+    /// </summary>
+    public LoadedScene LoadLevel(int index)
+    {
+        if (index < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index));
+        }
+
+        string name = index == 0 ? "mainData" : "level" + index;
+        SerializedFile? file = FindFile(name);
+        if (file is null)
+        {
+            Warn($"bundle has no '{name}' SerializedFile");
+            return new LoadedScene(name, Array.Empty<UE.GameObject>(), Array.Empty<UE.MonoBehaviour>(),
+                Array.Empty<string>());
+        }
+
+        int start = _warnings.Count;
+        if (index == 0)
+        {
+            ApplyGlobalManagers();
+        }
+
+        var roots = new List<UE.GameObject>();
+        foreach (ObjectInfo info in file.Objects)
+        {
+            if (info.ClassId == ClassGameObject)
+            {
+                if (Materialize(file, info.PathId) is UE.GameObject go && go.m_Transform.m_Parent is null)
+                {
+                    roots.Add(go);
+                }
+            }
+            else if (info.ClassId == ClassMonoBehaviour)
+            {
+                Materialize(file, info.PathId);
+            }
+        }
+
+        var behaviours = new List<UE.MonoBehaviour>();
+        foreach (ObjectInfo info in file.Objects)
+        {
+            if (info.ClassId == ClassMonoBehaviour
+                && _objects.TryGetValue((file, info.PathId), out UE.Object? o) && o is UE.MonoBehaviour mb)
+            {
+                behaviours.Add(mb);
+            }
+        }
+
+        return new LoadedScene(name, roots, behaviours, _warnings.GetRange(start, _warnings.Count - start));
+    }
+
+    // ---- IObjectResolver -------------------------------------------------------------------------------------
+
+    /// <summary>Resolves a PPtr that appears inside <paramref name="from"/>; creates the target lazily.</summary>
+    public UE.Object? Resolve(SerializedFile from, PPtr pptr)
+    {
+        ArgumentNullException.ThrowIfNull(from);
+        if (pptr.IsNull)
+        {
+            return null;
+        }
+
+        SerializedFile? target = FileFor(from, pptr.FileId);
+        return target is null ? null : Materialize(target, pptr.PathId);
+    }
+
+    // ---- global managers ------------------------------------------------------------------------------------
+
+    /// <summary>TagManager tags and layers plus InputManager axes, as stored in the bundle (empty when absent).</summary>
+    public GlobalManagers GetGlobalManagers()
+    {
+        var layers = new List<string>();
+        var axes = new List<UE.InputAxisDefinition>();
+        foreach (SerializedFile file in _files)
+        {
+            foreach (ObjectInfo info in file.Objects)
+            {
+                if (info.ClassId == ClassTagManager && layers.Count == 0)
+                {
+                    if (ReadRaw(file, info) is { } tm)
+                    {
+                        layers.AddRange(ReadLayerNames(tm));
+                    }
+                }
+                else if (info.ClassId == ClassInputManager && axes.Count == 0)
+                {
+                    if (ReadRaw(file, info) is { } im)
+                    {
+                        foreach (object? item in TreeValues.Items(TreeValues.Get(im, "m_Axes")))
+                        {
+                            if (item is IDictionary<string, object?> axis)
+                            {
+                                axes.Add(ReadAxis(axis));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return new GlobalManagers(_tags.ToArray(), layers.ToArray(), axes.ToArray());
+    }
+
+    /// <summary>
+    /// Applies TagManager layer names to <see cref="UE.LayerMask"/> and the InputManager axes to <see cref="UE.Input"/>.
+    /// Called automatically by <see cref="LoadLevel"/>(0).
+    /// </summary>
+    public void ApplyGlobalManagers()
+    {
+        GlobalManagers globals = GetGlobalManagers();
+        UE.LayerMask.ClearLayers();
+        for (int i = 0; i < globals.Layers.Count && i < 32; i++)
+        {
+            if (!string.IsNullOrEmpty(globals.Layers[i]))
+            {
+                UE.LayerMask.RegisterLayer(i, globals.Layers[i]);
+            }
+        }
+
+        if (globals.InputAxes.Count > 0)
+        {
+            UE.Input.LoadAxes(globals.InputAxes);
+        }
+    }
+
+    // ---- materialization -------------------------------------------------------------------------------------
+
+    private UE.Object? Materialize(SerializedFile file, long pathId)
+    {
+        if (_objects.TryGetValue((file, pathId), out UE.Object? cached))
+        {
+            return cached;
+        }
+
+        ObjectInfo? info = file.GetObject(pathId);
+        if (info is null)
+        {
+            WarnOnce($"missing:{file.Name}", $"{file.Name}: PPtr to missing object {pathId} skipped");
+            return null;
+        }
+
+        if (info.ClassId == ClassGameObject)
+        {
+            return MaterializeGameObject(file, info);
+        }
+
+        if (info.ClassId == ClassTransform || info.ClassId == ClassRectTransform)
+        {
+            return MaterializeTransform(file, info);
+        }
+
+        if (info.ClassId == ClassMonoBehaviour)
+        {
+            return MaterializeMonoBehaviour(file, info);
+        }
+
+        if (info.ClassId == ClassMonoScript)
+        {
+            return null; // scripts are types, not shim objects
+        }
+
+        return MaterializeBuiltin(file, info);
+    }
+
+    private UE.Object? MaterializeGameObject(SerializedFile file, ObjectInfo info)
+    {
+        TypeTreeObject? raw = ReadRaw(file, info);
+        if (raw is null)
+        {
+            return null;
+        }
+
+        FA.GameObject decoded = FA.GameObject.Decode(raw);
+        var go = new UE.GameObject(decoded.Name);
+        go.m_ActiveSelf = decoded.IsActive;
+        go.m_Layer = decoded.Layer;
+        go.m_Tag = TagName(decoded.Tag);
+        _objects[(file, info.PathId)] = go;
+
+        long? transformId = null;
+        foreach (FA.ComponentRef c in decoded.Components)
+        {
+            if (c.Component.IsNull || c.Component.FileId != 0)
+            {
+                continue;
+            }
+
+            ObjectInfo? ci = file.GetObject(c.Component.PathId);
+            if (ci is not null && (ci.ClassId == ClassTransform || ci.ClassId == ClassRectTransform))
+            {
+                transformId = ci.PathId;
+                break;
+            }
+        }
+
+        if (transformId is long tId)
+        {
+            _objects[(file, tId)] = go.m_Transform;
+            PopulateTransform(file, tId, go.m_Transform);
+        }
+
+        foreach (FA.ComponentRef c in decoded.Components)
+        {
+            if (c.Component.IsNull || c.Component.FileId != 0 || c.Component.PathId == transformId)
+            {
+                continue;
+            }
+
+            Materialize(file, c.Component.PathId);
+        }
+
+        // Keep m_Transform first, then the components in the order the GameObject declares them.
+        var ordered = new List<UE.Component> { go.m_Transform };
+        foreach (FA.ComponentRef c in decoded.Components)
+        {
+            if (c.Component.IsNull || c.Component.FileId != 0)
+            {
+                continue;
+            }
+
+            if (_objects.TryGetValue((file, c.Component.PathId), out UE.Object? o) && o is UE.Component comp
+                && ReferenceEquals(comp.m_GameObject, go) && !Has(ordered, comp))
+            {
+                ordered.Add(comp);
+            }
+        }
+
+        foreach (UE.Component comp in go.m_Components.ToArray())
+        {
+            if (!Has(ordered, comp))
+            {
+                ordered.Add(comp);
+            }
+        }
+
+        go.m_Components.Clear();
+        go.m_Components.AddRange(ordered);
+        return go;
+    }
+
+    private UE.Object? MaterializeTransform(SerializedFile file, ObjectInfo info)
+    {
+        // Transforms are created with their GameObject; materialize the owner and pick up the cache entry.
+        TypeTreeObject? raw = ReadRaw(file, info);
+        if (raw is null)
+        {
+            return null;
+        }
+
+        PPtr owner = TreeValues.PPtrField(raw, "m_GameObject");
+        if (owner.IsNull)
+        {
+            WarnOnce($"transform:orphan:{file.Name}", $"{file.Name}: transform {info.PathId} has no GameObject; skipped");
+            return null;
+        }
+
+        Resolve(file, owner);
+        return _objects.TryGetValue((file, info.PathId), out UE.Object? t) ? t : null;
+    }
+
+    private void PopulateTransform(SerializedFile file, long transformId, UE.Transform t)
+    {
+        ObjectInfo? info = file.GetObject(transformId);
+        TypeTreeObject? raw = info is null ? null : ReadRaw(file, info);
+        if (raw is null)
+        {
+            return;
+        }
+
+        if (BinderFor(file).TryConvert(TreeValues.Get(raw, "m_LocalPosition"), typeof(UE.Vector3), out object? p))
+        {
+            t.m_LocalPosition = (UE.Vector3)p!;
+        }
+
+        if (BinderFor(file).TryConvert(TreeValues.Get(raw, "m_LocalRotation"), typeof(UE.Quaternion), out object? r))
+        {
+            t.m_LocalRotation = (UE.Quaternion)r!;
+        }
+
+        if (BinderFor(file).TryConvert(TreeValues.Get(raw, "m_LocalScale"), typeof(UE.Vector3), out object? s))
+        {
+            t.m_LocalScale = (UE.Vector3)s!;
+        }
+
+        // Parent link (the parent's populate also orders its child list; both are idempotent).
+        if (Resolve(file, TreeValues.PPtrField(raw, "m_Father")) is UE.Transform parent && !ReferenceEquals(parent, t))
+        {
+            t.m_Parent = parent;
+            if (!Has(parent.m_Children, t))
+            {
+                parent.m_Children.Add(t);
+            }
+        }
+
+        // Children, in file order.
+        var ordered = new List<UE.Transform>();
+        foreach (object? item in TreeValues.Items(TreeValues.Get(raw, "m_Children")))
+        {
+            if (!TreeValues.TryPPtr(item, out PPtr childRef))
+            {
+                continue;
+            }
+
+            if (Resolve(file, childRef) is UE.Transform child && !ReferenceEquals(child, t))
+            {
+                if (child.m_Parent is null)
+                {
+                    child.m_Parent = t;
+                }
+
+                if (ReferenceEquals(child.m_Parent, t) && !Has(ordered, child))
+                {
+                    ordered.Add(child);
+                }
+            }
+        }
+
+        foreach (UE.Transform child in t.m_Children.ToArray())
+        {
+            if (!Has(ordered, child))
+            {
+                ordered.Add(child);
+            }
+        }
+
+        t.m_Children.Clear();
+        t.m_Children.AddRange(ordered);
+    }
+
+    private UE.Object? MaterializeBuiltin(SerializedFile file, ObjectInfo info)
+    {
+        if (!BuiltinComponentFactory.IsKnown(info.ClassId))
+        {
+            WarnOnce($"class:{info.ClassId}", $"built-in class {info.ClassId} ({BuiltinComponentFactory.NameOf(info.ClassId)}) is not supported; skipped");
+            return null;
+        }
+
+        TypeTreeObject? raw = ReadRaw(file, info);
+        if (raw is null)
+        {
+            return null;
+        }
+
+        UE.GameObject? owner = null;
+        if (BuiltinComponentFactory.IsComponent(info.ClassId))
+        {
+            PPtr goRef = TreeValues.PPtrField(raw, "m_GameObject");
+            if (goRef.IsNull)
+            {
+                WarnOnce($"component:orphan:{info.ClassId}", $"{BuiltinComponentFactory.NameOf(info.ClassId)} without a GameObject skipped");
+                return null;
+            }
+
+            owner = Resolve(file, goRef) as UE.GameObject;
+            if (owner is null)
+            {
+                return null;
+            }
+
+            // Materializing the owner may have created this component already (via its m_Components list).
+            if (_objects.TryGetValue((file, info.PathId), out UE.Object? existing))
+            {
+                return existing;
+            }
+        }
+
+        ValueBinder binder = BinderFor(file);
+        UE.Object? shim = BuiltinComponentFactory.CreateShell(info.ClassId, raw, binder);
+        if (shim is null)
+        {
+            return null;
+        }
+
+        if (shim is UE.Component component && owner is not null)
+        {
+            component.m_GameObject = owner;
+            owner.m_Components.Add(component);
+        }
+
+        string name = TreeValues.Str(TreeValues.Get(raw, "m_Name"));
+        if (name.Length > 0)
+        {
+            shim.name = name;
+        }
+
+        _objects[(file, info.PathId)] = shim;
+        BuiltinComponentFactory.Populate(shim, info.ClassId, raw, binder);
+        return shim;
+    }
+
+    private UE.Object? MaterializeMonoBehaviour(SerializedFile file, ObjectInfo info)
+    {
+        TypeTreeObject? raw = ReadRaw(file, info);
+        if (raw is null)
+        {
+            return null;
+        }
+
+        PPtr scriptRef = TreeValues.PPtrField(raw, "m_Script");
+        Type? type = ResolveScriptType(file, scriptRef, out string description);
+        if (type is null)
+        {
+            ScriptNotFoundCount++;
+            WarnOnce($"script:{description}", $"script '{description}' not found in game assemblies; its MonoBehaviours are skipped");
+            return null;
+        }
+
+        PPtr goRef = TreeValues.PPtrField(raw, "m_GameObject");
+        if (goRef.IsNull)
+        {
+            return CreateScriptableObject(file, info, raw, type);
+        }
+
+        if (Resolve(file, goRef) is not UE.GameObject owner)
+        {
+            WarnOnce($"mb:orphan:{file.Name}", $"{file.Name}: MonoBehaviour {info.PathId} has no resolvable GameObject; skipped");
+            return null;
+        }
+
+        if (_objects.TryGetValue((file, info.PathId), out UE.Object? existing))
+        {
+            return existing;
+        }
+
+        if (!typeof(UE.MonoBehaviour).IsAssignableFrom(type))
+        {
+            WarnOnce($"mb:notmb:{type.FullName}", $"type '{type.FullName}' is not a MonoBehaviour; skipped");
+            return null;
+        }
+
+        UE.MonoBehaviour mb;
+        try
+        {
+            mb = (UE.MonoBehaviour)Activator.CreateInstance(type, nonPublic: true)!;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            WarnOnce($"mb:ctor:{type.FullName}", $"could not construct '{type.FullName}': {ex.GetType().Name}; skipped");
+            return null;
+        }
+
+        mb.m_GameObject = owner;
+        owner.m_Components.Add(mb);
+        string name = TreeValues.Str(TreeValues.Get(raw, "m_Name"));
+        if (name.Length > 0)
+        {
+            mb.name = name;
+        }
+
+        mb.m_Enabled = TreeValues.Bool(TreeValues.Get(raw, "m_Enabled"), true);
+        _objects[(file, info.PathId)] = mb;
+        Hydrate(mb, raw, file, info);
+        return mb;
+    }
+
+    private UE.Object? CreateScriptableObject(SerializedFile file, ObjectInfo info, TypeTreeObject raw, Type type)
+    {
+        if (!typeof(UE.ScriptableObject).IsAssignableFrom(type))
+        {
+            WarnOnce($"mb:noowner:{type.FullName}", $"MonoBehaviour '{type.FullName}' has no GameObject and is not a ScriptableObject; skipped");
+            return null;
+        }
+
+        UE.ScriptableObject so = UE.ScriptableObject.CreateInstance(type);
+        string name = TreeValues.Str(TreeValues.Get(raw, "m_Name"));
+        if (name.Length > 0)
+        {
+            so.name = name;
+        }
+
+        _objects[(file, info.PathId)] = so;
+        Hydrate(so, raw, file, info);
+        return so;
+    }
+
+    private void Hydrate(UE.Object target, TypeTreeObject raw, SerializedFile file, ObjectInfo info)
+    {
+        try
+        {
+            _hydrator.Populate(target, raw, file, this, _warnings);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Warn($"{file.Name}: hydrating {target.GetType().FullName} (path {info.PathId}) failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    // ---- scripts ---------------------------------------------------------------------------------------------
+
+    private Type? ResolveScriptType(SerializedFile from, PPtr scriptRef, out string description)
+    {
+        description = "<no script>";
+        if (scriptRef.IsNull)
+        {
+            return null;
+        }
+
+        SerializedFile? scriptFile = FileFor(from, scriptRef.FileId);
+        ObjectInfo? info = scriptFile?.GetObject(scriptRef.PathId);
+        if (scriptFile is null || info is null || info.ClassId != ClassMonoScript)
+        {
+            description = $"<unresolved script {scriptRef.PathId}>";
+            return null;
+        }
+
+        TypeTreeObject? raw = ReadRaw(scriptFile, info);
+        if (raw is null)
+        {
+            return null;
+        }
+
+        FA.MonoScript script = FA.MonoScript.Decode(raw);
+        description = string.IsNullOrEmpty(script.Namespace)
+            ? $"{script.ClassName} ({script.AssemblyName})"
+            : $"{script.Namespace}.{script.ClassName} ({script.AssemblyName})";
+        return FindType(script);
+    }
+
+    private Type? FindType(FA.MonoScript script)
+    {
+        Dictionary<string, List<Type>> index = TypeIndex();
+        string key = string.IsNullOrEmpty(script.Namespace) ? script.ClassName : script.Namespace + "." + script.ClassName;
+        if (!index.TryGetValue(key, out List<Type>? candidates) || candidates.Count == 0)
+        {
+            return null;
+        }
+
+        if (candidates.Count == 1)
+        {
+            return candidates[0];
+        }
+
+        string wanted = GameAssemblyLoadContext.Normalize(StripDll(script.AssemblyName));
+        foreach (Type candidate in candidates)
+        {
+            if (GameAssemblyLoadContext.Normalize(candidate.Assembly.GetName().Name ?? string.Empty) == wanted)
+            {
+                return candidate;
+            }
+        }
+
+        return candidates[0];
+    }
+
+    private Dictionary<string, List<Type>> TypeIndex()
+    {
+        if (_typeIndex is not null)
+        {
+            return _typeIndex;
+        }
+
+        var index = new Dictionary<string, List<Type>>(StringComparer.Ordinal);
+        foreach (Assembly asm in _alc.GameAssemblies)
+        {
+            foreach (Type type in AssemblyTypes.GetTypesSafe(asm, _typeLoadErrors))
+            {
+                string key = string.IsNullOrEmpty(type.Namespace) ? type.Name : type.Namespace + "." + type.Name;
+                if (!index.TryGetValue(key, out List<Type>? list))
+                {
+                    index[key] = list = new List<Type>();
+                }
+
+                list.Add(type);
+            }
+        }
+
+        foreach (string error in _typeLoadErrors)
+        {
+            _log?.Invoke($"assembly type load: {error}");
+        }
+
+        _typeIndex = index;
+        return index;
+    }
+
+    // ---- file lookup -----------------------------------------------------------------------------------------
+
+    private SerializedFile? FindFile(string name)
+    {
+        string key = NormalizeKey(name);
+        return _files.FirstOrDefault(f => string.Equals(NormalizeKey(f.Name), key, StringComparison.Ordinal));
+    }
+
+    private SerializedFile? FileFor(SerializedFile from, int fileId)
+    {
+        if (fileId == 0)
+        {
+            return from;
+        }
+
+        int index = fileId - 1;
+        if (index < 0 || index >= from.Externals.Count)
+        {
+            WarnOnce($"fileid:{from.Name}:{fileId}", $"{from.Name}: external file id {fileId} is out of range");
+            return null;
+        }
+
+        FileIdentifier ext = from.Externals[index];
+        string path = string.IsNullOrEmpty(ext.PathName) ? ext.AssetPath : ext.PathName;
+        string key = NormalizeKey(path);
+        if (_filesByKey.TryGetValue(key, out SerializedFile? file) || _filesByBase.TryGetValue(BaseKey(key), out file))
+        {
+            return file;
+        }
+
+        WarnOnce($"external:{path}", $"external '{path}' is not in the bundle; references to it resolve to null");
+        return null;
+    }
+
+    /// <summary>
+    /// Case-insensitive key with '/' separators and the 'library/' and 'resources/' prefixes removed, so that externals
+    /// such as 'library/unity default resources' and 'resources/unity_builtin_extra' compare with bundle entry names.
+    /// </summary>
+    internal static string NormalizeKey(string name)
+    {
+        string s = name.Replace('\\', '/').Trim().ToLowerInvariant();
+        if (s.StartsWith("archive:/", StringComparison.Ordinal))
+        {
+            s = s.Substring("archive:/".Length);
+        }
+
+        bool stripped = true;
+        while (stripped)
+        {
+            stripped = false;
+            foreach (string prefix in new[] { "library/", "resources/" })
+            {
+                if (s.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    s = s.Substring(prefix.Length);
+                    stripped = true;
+                }
+            }
+        }
+
+        return s.TrimStart('/');
+    }
+
+    private static string BaseKey(string key)
+    {
+        int slash = key.LastIndexOf('/');
+        return slash >= 0 ? key.Substring(slash + 1) : key;
+    }
+
+    private static string StripDll(string name) =>
+        name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? name.Substring(0, name.Length - 4) : name;
+
+    // ---- helpers ---------------------------------------------------------------------------------------------
+
+    private ValueBinder BinderFor(SerializedFile file) =>
+        new ValueBinder(pp => Resolve(file, pp), WarnOnce);
+
+    private TypeTreeObject? ReadRaw(SerializedFile file, ObjectInfo info)
+    {
+        try
+        {
+            return file.ReadObject(info) as TypeTreeObject;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            WarnOnce($"read:{file.Name}:{info.ClassId}", $"{file.Name}: could not read object {info.PathId} (class {info.ClassId}): {ex.GetType().Name}");
+            return null;
+        }
+    }
+
+    private string TagName(int index) => index >= 0 && index < _tags.Count ? _tags[index] : "Untagged";
+
+    private List<string> ReadTagNames()
+    {
+        var names = new List<string>(s_builtinTags);
+        foreach (SerializedFile file in _files)
+        {
+            foreach (ObjectInfo info in file.Objects)
+            {
+                if (info.ClassId != ClassTagManager)
+                {
+                    continue;
+                }
+
+                TypeTreeObject? raw = ReadRaw(file, info);
+                if (raw is null)
+                {
+                    continue;
+                }
+
+                // Custom tags are stored in the "tags" list (older builds: "m_Tags"); they follow the built-in table.
+                List<object?> custom = TreeValues.Items(TreeValues.Get(raw, "tags"));
+                if (custom.Count == 0)
+                {
+                    custom = TreeValues.Items(TreeValues.Get(raw, "m_Tags"));
+                }
+
+                names.AddRange(custom.Select(x => TreeValues.Str(x)));
+                return names;
+            }
+        }
+
+        return names;
+    }
+
+    /// <summary>Layer names from the TagManager's "Builtin Layer N" / "User Layer N" fields (32 slots; empty = unnamed).</summary>
+    private static List<string> ReadLayerNames(TypeTreeObject tagManager)
+    {
+        var names = new List<string>(32);
+        for (int i = 0; i < 32; i++)
+        {
+            object? value = TreeValues.Get(tagManager, "Builtin Layer " + i) ?? TreeValues.Get(tagManager, "User Layer " + i);
+            names.Add(TreeValues.Str(value));
+        }
+
+        return names;
+    }
+
+    private static UE.InputAxisDefinition ReadAxis(IDictionary<string, object?> axis)
+    {
+        string S(string a, string b) => TreeValues.Str(TreeValues.Get(axis, a) ?? TreeValues.Get(axis, b));
+        var def = new UE.InputAxisDefinition
+        {
+            name = S("m_Name", "name"),
+            descriptiveName = S("descriptiveName", "m_DescriptiveName"),
+            positiveButton = S("positiveButton", "m_PositiveButton"),
+            negativeButton = S("negativeButton", "m_NegativeButton"),
+            altPositiveButton = S("altPositiveButton", "m_AltPositiveButton"),
+            altNegativeButton = S("altNegativeButton", "m_AltNegativeButton"),
+            gravity = TreeValues.Float(TreeValues.Get(axis, "gravity"), 3f),
+            dead = TreeValues.Float(TreeValues.Get(axis, "dead"), 0.001f),
+            sensitivity = TreeValues.Float(TreeValues.Get(axis, "sensitivity"), 3f),
+            snap = TreeValues.Bool(TreeValues.Get(axis, "snap")),
+            invert = TreeValues.Bool(TreeValues.Get(axis, "invert")),
+            axis = TreeValues.Int(TreeValues.Get(axis, "axis"), 1),
+            joyNum = TreeValues.Int(TreeValues.Get(axis, "joyNum")),
+        };
+        int type = TreeValues.Int(TreeValues.Get(axis, "type"));
+        if (Enum.IsDefined(typeof(UE.InputAxisType), type))
+        {
+            def.type = (UE.InputAxisType)type;
+        }
+
+        return def;
+    }
+
+    private static bool Has<T>(List<T> list, T item) where T : class
+    {
+        foreach (T x in list)
+        {
+            if (ReferenceEquals(x, item))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void Warn(string message)
+    {
+        _warnings.Add(message);
+        _log?.Invoke(message);
+    }
+
+    private void WarnOnce(string key, string message)
+    {
+        if (_warnedKeys.Add(key))
+        {
+            Warn(message);
+        }
+    }
+
+    /// <summary>Reads bundle entries into memory, skipping raw stream blobs (.resS/.resource) that are never parsed.</summary>
+    private static IReadOnlyList<(string name, byte[] data)> ReadEntries(BundleFile bundle)
+    {
+        ArgumentNullException.ThrowIfNull(bundle);
+        var entries = new List<(string name, byte[] data)>();
+        foreach (BundleEntry entry in bundle.Entries)
+        {
+            if (entry.Path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase)
+                || entry.Path.EndsWith(".resource", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            entries.Add((entry.Path, entry.ReadAllBytes()));
+        }
+
+        return entries;
+    }
+}

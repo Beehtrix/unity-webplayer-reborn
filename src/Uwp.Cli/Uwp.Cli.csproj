@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>uwp</AssemblyName>
+    <RootNamespace>Uwp.Cli</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Uwp.Formats\Uwp.Formats.csproj" />
+    <ProjectReference Include="..\Uwp.Runtime\Uwp.Runtime.csproj" />
+  </ItemGroup>
+</Project>

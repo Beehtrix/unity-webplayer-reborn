@@ -1,0 +1,606 @@
+// Clean-room UnityEngine shim: Input (documented Unity API semantics).
+//
+// Runtime hooks (internal):
+//   Input.Source (IInputSource)     - runtime supplies raw device state each frame.
+//   Input.BeginFrame()              - call once per frame AFTER Source has been updated. Does
+//                                     per-frame edge detection (GetKeyDown/Up, GetMouseButtonDown/Up,
+//                                     anyKeyDown) and samples every axis.
+//   Input.LoadAxes(IEnumerable<InputAxisDefinition>) - replace the virtual axes with the game's
+//                                     InputManager asset. Default set = Unity's stock axes.
+//
+// Coordinates: mousePosition is bottom-left origin in pixels. IInputSource reports the mouse in
+// top-left origin pixels (as browsers do); Input converts using Screen.height.
+// Per-frame edges use an internal held-state snapshot; nothing is latched between frames.
+using System;
+using System.Collections.Generic;
+using System.Text.RegularExpressions;
+
+namespace UnityEngine
+{
+    /// <summary>Raw device state supplied by the runtime. Implement in Uwp.Runtime.</summary>
+    internal interface IInputSource
+    {
+        /// <summary>True while the key/mouse button/joystick button is physically held.</summary>
+        bool IsKeyHeld(KeyCode key);
+        /// <summary>Mouse position in pixels, top-left origin.</summary>
+        float MouseX { get; }
+        float MouseY { get; }
+        /// <summary>Mouse movement since last frame, in pixels (Y positive = down, as browsers report).</summary>
+        float MouseDeltaX { get; }
+        float MouseDeltaY { get; }
+        /// <summary>Scroll wheel delta since last frame (positive = scroll up).</summary>
+        float ScrollDelta { get; }
+        /// <summary>Text typed since last frame.</summary>
+        string InputString { get; }
+        /// <summary>Touch state for this frame.</summary>
+        Touch[] Touches { get; }
+        Vector3 Acceleration { get; }
+        /// <summary>Joystick axis value in [-1,1]. joystick 0 = any; axis is 1-based Unity axis index (1 = X).</summary>
+        float JoystickAxis(int joystick, int axis);
+    }
+
+    internal sealed class NullInputSource : IInputSource
+    {
+        public bool IsKeyHeld(KeyCode key) { return false; }
+        public float MouseX { get { return 0f; } }
+        public float MouseY { get { return 0f; } }
+        public float MouseDeltaX { get { return 0f; } }
+        public float MouseDeltaY { get { return 0f; } }
+        public float ScrollDelta { get { return 0f; } }
+        public string InputString { get { return string.Empty; } }
+        public Touch[] Touches { get { return new Touch[0]; } }
+        public Vector3 Acceleration { get { return new Vector3(0f, 0f, 0f); } }
+        public float JoystickAxis(int joystick, int axis) { return 0f; }
+    }
+
+    public enum InputAxisType
+    {
+        KeyOrMouseButton = 0,
+        MouseMovement = 1,
+        JoystickAxis = 2
+    }
+
+    /// <summary>One entry of the game's InputManager (Edit > Project Settings > Input).</summary>
+    public sealed class InputAxisDefinition
+    {
+        public string name = string.Empty;
+        public string descriptiveName = string.Empty;
+        public string positiveButton = string.Empty;
+        public string negativeButton = string.Empty;
+        public string altPositiveButton = string.Empty;
+        public string altNegativeButton = string.Empty;
+        public float gravity = 3f;
+        public float dead = 0.001f;
+        public float sensitivity = 3f;
+        public bool snap;
+        public bool invert;
+        public InputAxisType type = InputAxisType.KeyOrMouseButton;
+        public int axis = 1;
+        public int joyNum;
+    }
+
+    public static class Input
+    {
+        private const int KeyArraySize = 512;
+
+        private sealed class AxisState
+        {
+            public InputAxisDefinition Def;
+            public KeyCode Pos, Neg, AltPos, AltNeg;
+            public float Raw;
+            public float Smooth;
+        }
+
+        private static readonly object _sync = new object();
+        private static readonly bool[] _held = new bool[KeyArraySize];
+        private static readonly bool[] _down = new bool[KeyArraySize];
+        private static readonly bool[] _up = new bool[KeyArraySize];
+        private static readonly int[] _keyList = BuildKeyList();
+        private static readonly Dictionary<string, AxisState> _axes = new Dictionary<string, AxisState>(StringComparer.Ordinal);
+        private static readonly HashSet<string> _warnedAxes = new HashSet<string>(StringComparer.Ordinal);
+
+        private static IInputSource _source = new NullInputSource();
+        private static bool _anyKey, _anyKeyDown;
+        private static string _inputString = string.Empty;
+        private static Touch[] _touches = new Touch[0];
+        private static Vector3 _acceleration;
+        private static float _mouseX, _mouseY, _mouseDeltaX, _mouseDeltaY, _scroll;
+        private static bool _multiTouchEnabled = true;
+        private static bool _compensateSensors = true;
+        private static bool _mousePresent = true;
+        private static bool _simulateMouseWithTouches;
+
+        static Input()
+        {
+            LoadAxes(DefaultAxes());
+        }
+
+        // ---- Public properties ----
+
+        public static bool anyKey
+        {
+            get { lock (_sync) { return _anyKey; } }
+        }
+
+        public static bool anyKeyDown
+        {
+            get { lock (_sync) { return _anyKeyDown; } }
+        }
+
+        public static string inputString
+        {
+            get { lock (_sync) { return _inputString; } }
+        }
+
+        public static Vector3 mousePosition
+        {
+            get
+            {
+                lock (_sync) { return new Vector3(_mouseX, Screen.height - _mouseY, 0f); }
+            }
+        }
+
+        public static Vector2 mouseScrollDelta
+        {
+            get
+            {
+                lock (_sync) { return new Vector2(0f, _scroll); }
+            }
+        }
+
+        public static bool mousePresent { get { return _mousePresent; } }
+
+        public static Vector3 acceleration
+        {
+            get { lock (_sync) { return _acceleration; } }
+        }
+
+        public static int touchCount
+        {
+            get { lock (_sync) { return _touches.Length; } }
+        }
+
+        public static Touch[] touches
+        {
+            get { lock (_sync) { return (Touch[])_touches.Clone(); } }
+        }
+
+        public static bool multiTouchEnabled
+        {
+            get { return _multiTouchEnabled; }
+            set { _multiTouchEnabled = value; }
+        }
+
+        public static bool simulateMouseWithTouches
+        {
+            get { return _simulateMouseWithTouches; }
+            set { _simulateMouseWithTouches = value; }
+        }
+
+        public static bool compensateSensors
+        {
+            get { return _compensateSensors; }
+            set { _compensateSensors = value; }
+        }
+
+        // ---- Keyboard ----
+
+        public static bool GetKey(KeyCode key)
+        {
+            return IsHeld(key);
+        }
+
+        public static bool GetKey(string name)
+        {
+            KeyCode k;
+            return TryParseKeyName(name, out k) && IsHeld(k);
+        }
+
+        public static bool GetKeyDown(KeyCode key)
+        {
+            return IsEdge(key, _down);
+        }
+
+        public static bool GetKeyDown(string name)
+        {
+            KeyCode k;
+            return TryParseKeyName(name, out k) && IsEdge(k, _down);
+        }
+
+        public static bool GetKeyUp(KeyCode key)
+        {
+            return IsEdge(key, _up);
+        }
+
+        public static bool GetKeyUp(string name)
+        {
+            KeyCode k;
+            return TryParseKeyName(name, out k) && IsEdge(k, _up);
+        }
+
+        // ---- Mouse ----
+
+        public static bool GetMouseButton(int button)
+        {
+            return IsHeld(MouseKey(button));
+        }
+
+        public static bool GetMouseButtonDown(int button)
+        {
+            return IsEdge(MouseKey(button), _down);
+        }
+
+        public static bool GetMouseButtonUp(int button)
+        {
+            return IsEdge(MouseKey(button), _up);
+        }
+
+        // ---- Touch ----
+
+        public static Touch GetTouch(int index)
+        {
+            lock (_sync)
+            {
+                if (index < 0 || index >= _touches.Length)
+                    throw new ArgumentOutOfRangeException("index");
+                return _touches[index];
+            }
+        }
+
+        // ---- Axes ----
+
+        public static float GetAxis(string axisName)
+        {
+            lock (_sync)
+            {
+                AxisState a;
+                return TryGetAxis(axisName, out a) ? a.Smooth : 0f;
+            }
+        }
+
+        public static float GetAxisRaw(string axisName)
+        {
+            lock (_sync)
+            {
+                AxisState a;
+                return TryGetAxis(axisName, out a) ? a.Raw : 0f;
+            }
+        }
+
+        public static bool GetButton(string buttonName)
+        {
+            return ButtonState(buttonName, 0);
+        }
+
+        public static bool GetButtonDown(string buttonName)
+        {
+            return ButtonState(buttonName, 1);
+        }
+
+        public static bool GetButtonUp(string buttonName)
+        {
+            return ButtonState(buttonName, 2);
+        }
+
+        // ---- Runtime hooks (internal) ----
+
+        /// <summary>Runtime hook: install the device source. Null restores the null source.</summary>
+        internal static void SetSource(IInputSource source)
+        {
+            lock (_sync) { _source = source ?? new NullInputSource(); }
+        }
+
+        /// <summary>Runtime hook: replace the virtual axes with the game's InputManager definitions.</summary>
+        internal static void LoadAxes(IEnumerable<InputAxisDefinition> definitions)
+        {
+            lock (_sync)
+            {
+                _axes.Clear();
+                _warnedAxes.Clear();
+                if (definitions == null) return;
+                foreach (InputAxisDefinition def in definitions)
+                {
+                    if (def == null || string.IsNullOrEmpty(def.name)) continue;
+                    AxisState s = new AxisState();
+                    s.Def = def;
+                    s.Pos = ParseOrNone(def.positiveButton);
+                    s.Neg = ParseOrNone(def.negativeButton);
+                    s.AltPos = ParseOrNone(def.altPositiveButton);
+                    s.AltNeg = ParseOrNone(def.altNegativeButton);
+                    _axes[def.name] = s;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Runtime hook: called once per frame after the source is up to date. Performs edge detection
+        /// and advances smoothed axes using Time.unscaledDeltaTime.
+        /// </summary>
+        internal static void BeginFrame()
+        {
+            lock (_sync)
+            {
+                IInputSource src = _source;
+                bool anyHeld = false, anyDown = false;
+
+                for (int i = 0; i < _keyList.Length; i++)
+                {
+                    int k = _keyList[i];
+                    bool now = src.IsKeyHeld((KeyCode)k);
+                    _down[k] = now && !_held[k];
+                    _up[k] = !now && _held[k];
+                    _held[k] = now;
+                    anyHeld |= now;
+                    anyDown |= _down[k];
+                }
+                _anyKey = anyHeld;
+                _anyKeyDown = anyDown;
+
+                _inputString = src.InputString ?? string.Empty;
+                _touches = src.Touches ?? new Touch[0];
+                _acceleration = src.Acceleration;
+                _mouseX = src.MouseX;
+                _mouseY = src.MouseY;
+                _mouseDeltaX = src.MouseDeltaX;
+                _mouseDeltaY = src.MouseDeltaY;
+                _scroll = src.ScrollDelta;
+
+                float dt = Time.unscaledDeltaTime;
+                foreach (AxisState a in _axes.Values)
+                    SampleAxis(a, src, dt);
+            }
+        }
+
+        // ---- Implementation ----
+
+        private static bool IsHeld(KeyCode key)
+        {
+            int k = (int)key;
+            lock (_sync) { return k > 0 && k < KeyArraySize && _held[k]; }
+        }
+
+        private static bool IsEdge(KeyCode key, bool[] table)
+        {
+            int k = (int)key;
+            lock (_sync) { return k > 0 && k < KeyArraySize && table[k]; }
+        }
+
+        private static KeyCode MouseKey(int button)
+        {
+            return button >= 0 && button <= 6 ? (KeyCode)(323 + button) : KeyCode.None;
+        }
+
+        // Caller holds _sync.
+        private static bool TryGetAxis(string name, out AxisState a)
+        {
+            if (name != null && _axes.TryGetValue(name, out a)) return true;
+            a = null;
+            if (name != null && _warnedAxes.Add(name))
+                Debug.LogError("Input: axis '" + name + "' is not set up. Add it to the InputManager.");
+            return false;
+        }
+
+        // Caller holds _sync (for axes) or not (for buttons, which only read held state).
+        private static bool ButtonState(string name, int mode)
+        {
+            AxisState a;
+            bool pos, alt;
+            lock (_sync)
+            {
+                if (!TryGetAxis(name, out a)) return false;
+                if (mode == 0)
+                {
+                    return IsHeldLocked(a.Pos) || IsHeldLocked(a.AltPos);
+                }
+                KeyCode p = a.Pos, ap = a.AltPos;
+                pos = mode == 1 ? IsEdgeLocked(p, _down) : IsEdgeLocked(p, _up);
+                alt = mode == 1 ? IsEdgeLocked(ap, _down) : IsEdgeLocked(ap, _up);
+            }
+            return pos || alt;
+        }
+
+        private static bool IsHeldLocked(KeyCode key)
+        {
+            int k = (int)key;
+            return k > 0 && k < KeyArraySize && _held[k];
+        }
+
+        private static bool IsEdgeLocked(KeyCode key, bool[] table)
+        {
+            int k = (int)key;
+            return k > 0 && k < KeyArraySize && table[k];
+        }
+
+        // Caller holds _sync.
+        private static void SampleAxis(AxisState a, IInputSource src, float dt)
+        {
+            InputAxisDefinition d = a.Def;
+            float raw;
+            float smooth;
+
+            switch (d.type)
+            {
+                case InputAxisType.MouseMovement:
+                    {
+                        float delta = d.axis == 2 ? _mouseDeltaY : d.axis == 3 ? _scroll : _mouseDeltaX;
+                        if (d.invert) delta = -delta;
+                        raw = delta;
+                        smooth = delta * d.sensitivity;
+                        break;
+                    }
+                case InputAxisType.JoystickAxis:
+                    {
+                        raw = src.JoystickAxis(d.joyNum, d.axis);
+                        if (d.invert) raw = -raw;
+                        smooth = Math.Abs(raw) < d.dead ? 0f : raw;
+                        break;
+                    }
+                default:
+                    {
+                        float target = 0f;
+                        if (IsHeldLocked(a.Pos) || IsHeldLocked(a.AltPos)) target += 1f;
+                        if (IsHeldLocked(a.Neg) || IsHeldLocked(a.AltNeg)) target -= 1f;
+                        if (d.invert) target = -target;
+                        raw = target;
+                        if (d.snap && a.Smooth != 0f && Math.Sign(a.Smooth) != Math.Sign(target)) a.Smooth = 0f;
+                        float rate = target != 0f ? d.sensitivity : d.gravity;
+                        smooth = MoveTowards(a.Smooth, target, rate * dt);
+                        if (Math.Abs(smooth) < d.dead) smooth = 0f;
+                        break;
+                    }
+            }
+
+            a.Raw = raw;
+            a.Smooth = smooth;
+        }
+
+        private static float MoveTowards(float current, float target, float maxDelta)
+        {
+            if (Math.Abs(target - current) <= maxDelta) return target;
+            return current + Math.Sign(target - current) * maxDelta;
+        }
+
+        private static KeyCode ParseOrNone(string name)
+        {
+            KeyCode k;
+            return TryParseKeyName(name, out k) ? k : KeyCode.None;
+        }
+
+        private static int[] BuildKeyList()
+        {
+            List<int> list = new List<int>();
+            foreach (KeyCode k in Enum.GetValues(typeof(KeyCode)))
+            {
+                int v = (int)k;
+                if (v > 0 && v < KeyArraySize) list.Add(v);
+            }
+            return list.ToArray();
+        }
+
+        private static IEnumerable<InputAxisDefinition> DefaultAxes()
+        {
+            yield return Axis("Horizontal", "right", "left", "d", "a", 0, 1, 3f, 3f);
+            yield return Axis("Vertical", "up", "down", "w", "s", 0, 1, 3f, 3f);
+            yield return Axis("Fire1", "left ctrl", string.Empty, "mouse 0", string.Empty, 0, 1, 1000f, 1000f);
+            yield return Axis("Fire2", "left alt", string.Empty, "mouse 1", string.Empty, 0, 1, 1000f, 1000f);
+            yield return Axis("Fire3", "left shift", string.Empty, "mouse 2", string.Empty, 0, 1, 1000f, 1000f);
+            yield return Axis("Jump", "space", string.Empty, string.Empty, string.Empty, 0, 1, 1000f, 1000f);
+            yield return Axis("Submit", "return", string.Empty, "enter", string.Empty, 0, 1, 1000f, 1000f);
+            yield return Axis("Cancel", "escape", string.Empty, string.Empty, string.Empty, 0, 1, 1000f, 1000f);
+            yield return MouseAxis("Mouse X", 1);
+            yield return MouseAxis("Mouse Y", 2);
+            yield return MouseAxis("Mouse ScrollWheel", 3);
+        }
+
+        private static InputAxisDefinition Axis(string name, string pos, string neg, string altPos, string altNeg,
+            int joy, int axis, float sensitivity, float gravity)
+        {
+            return new InputAxisDefinition
+            {
+                name = name, descriptiveName = name,
+                positiveButton = pos, negativeButton = neg,
+                altPositiveButton = altPos, altNegativeButton = altNeg,
+                type = InputAxisType.KeyOrMouseButton,
+                axis = axis, joyNum = joy,
+                sensitivity = sensitivity, gravity = gravity, dead = 0.001f
+            };
+        }
+
+        private static InputAxisDefinition MouseAxis(string name, int axis)
+        {
+            return new InputAxisDefinition
+            {
+                name = name, descriptiveName = name,
+                type = InputAxisType.MouseMovement,
+                axis = axis, sensitivity = 0.1f, gravity = 0f, dead = 0f
+            };
+        }
+
+        private static readonly Regex MouseRx = new Regex("^mouse (\\d)$", RegexOptions.Compiled);
+        private static readonly Regex JoyBtnRx = new Regex("^joystick button (\\d+)$", RegexOptions.Compiled);
+        private static readonly Regex JoyNumBtnRx = new Regex("^joystick (\\d) button (\\d+)$", RegexOptions.Compiled);
+        private static readonly Regex FKeyRx = new Regex("^f(\\d{1,2})$", RegexOptions.Compiled);
+        private static readonly Regex KeypadRx = new Regex("^keypad (\\d)$", RegexOptions.Compiled);
+
+        private static readonly Dictionary<string, KeyCode> NamedKeys = new Dictionary<string, KeyCode>(StringComparer.Ordinal)
+        {
+            { "backspace", KeyCode.Backspace }, { "tab", KeyCode.Tab }, { "clear", KeyCode.Clear },
+            { "return", KeyCode.Return }, { "enter", KeyCode.Return }, { "pause", KeyCode.Pause },
+            { "escape", KeyCode.Escape }, { "space", KeyCode.Space }, { "delete", KeyCode.Delete },
+            { "up", KeyCode.UpArrow }, { "down", KeyCode.DownArrow }, { "right", KeyCode.RightArrow },
+            { "left", KeyCode.LeftArrow }, { "insert", KeyCode.Insert }, { "home", KeyCode.Home },
+            { "end", KeyCode.End }, { "page up", KeyCode.PageUp }, { "page down", KeyCode.PageDown },
+            { "num lock", KeyCode.Numlock }, { "caps lock", KeyCode.CapsLock }, { "scroll lock", KeyCode.ScrollLock },
+            { "right shift", KeyCode.RightShift }, { "left shift", KeyCode.LeftShift },
+            { "right ctrl", KeyCode.RightControl }, { "right control", KeyCode.RightControl },
+            { "left ctrl", KeyCode.LeftControl }, { "left control", KeyCode.LeftControl },
+            { "right alt", KeyCode.RightAlt }, { "left alt", KeyCode.LeftAlt },
+            { "right cmd", KeyCode.RightCommand }, { "right command", KeyCode.RightCommand },
+            { "left cmd", KeyCode.LeftCommand }, { "left command", KeyCode.LeftCommand },
+            { "left windows", KeyCode.LeftWindows }, { "right windows", KeyCode.RightWindows },
+            { "alt gr", KeyCode.AltGr }, { "help", KeyCode.Help }, { "print screen", KeyCode.Print },
+            { "sys req", KeyCode.SysReq }, { "break", KeyCode.Break }, { "menu", KeyCode.Menu },
+            { "keypad period", KeyCode.KeypadPeriod }, { "keypad .", KeyCode.KeypadPeriod },
+            { "keypad divide", KeyCode.KeypadDivide }, { "keypad /", KeyCode.KeypadDivide },
+            { "keypad multiply", KeyCode.KeypadMultiply }, { "keypad *", KeyCode.KeypadMultiply },
+            { "keypad minus", KeyCode.KeypadMinus }, { "keypad -", KeyCode.KeypadMinus },
+            { "keypad plus", KeyCode.KeypadPlus }, { "keypad +", KeyCode.KeypadPlus },
+            { "keypad enter", KeyCode.KeypadEnter }, { "keypad equals", KeyCode.KeypadEquals },
+            { "keypad =", KeyCode.KeypadEquals }
+        };
+
+        /// <summary>Maps a Unity key/button name ("a", "space", "left shift", "mouse 0", "joystick button 3") to a KeyCode.</summary>
+        internal static bool TryParseKeyName(string name, out KeyCode key)
+        {
+            key = KeyCode.None;
+            if (string.IsNullOrEmpty(name)) return false;
+            string n = name.Trim().ToLowerInvariant();
+            if (n.Length == 0) return false;
+
+            if (n.Length == 1)
+            {
+                key = (KeyCode)(int)n[0];   // printable ASCII keys share Unity's character codes
+                return true;
+            }
+
+            KeyCode named;
+            if (NamedKeys.TryGetValue(n, out named)) { key = named; return true; }
+
+            Match m = MouseRx.Match(n);
+            if (m.Success) { key = (KeyCode)(323 + int.Parse(m.Groups[1].Value)); return key != KeyCode.None && (int)key <= 329; }
+
+            m = JoyBtnRx.Match(n);
+            if (m.Success)
+            {
+                int b = int.Parse(m.Groups[1].Value);
+                if (b > 19) return false;
+                key = (KeyCode)(330 + b);
+                return true;
+            }
+
+            m = JoyNumBtnRx.Match(n);
+            if (m.Success)
+            {
+                int j = int.Parse(m.Groups[1].Value);
+                int b = int.Parse(m.Groups[2].Value);
+                if (j < 1 || j > 8 || b > 19) return false;
+                key = (KeyCode)(350 + (j - 1) * 20 + b);
+                return true;
+            }
+
+            m = FKeyRx.Match(n);
+            if (m.Success)
+            {
+                int f = int.Parse(m.Groups[1].Value);
+                if (f < 1 || f > 15) return false;
+                key = (KeyCode)(281 + f);
+                return true;
+            }
+
+            m = KeypadRx.Match(n);
+            if (m.Success) { key = (KeyCode)(256 + int.Parse(m.Groups[1].Value)); return true; }
+
+            return false;
+        }
+    }
+}

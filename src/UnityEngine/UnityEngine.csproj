@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Clean-room UnityEngine shim. AssemblyName must stay "UnityEngine" so game MemberRefs bind to it. -->
+  <PropertyGroup>
+    <AssemblyName>UnityEngine</AssemblyName>
+    <RootNamespace>UnityEngine</RootNamespace>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <NoWarn>$(NoWarn);CS0660;CS0661;CS0108;CS0114;CS1591</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Uwp.Runtime" />
+    <InternalsVisibleTo Include="Uwp.Formats.Tests" />
+    <InternalsVisibleTo Include="UnityEngine.Tests" />
+  </ItemGroup>
+</Project>

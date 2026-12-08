@@ -1,0 +1,13 @@
+# user-supplied game files never enter the repo
+testdata/
+*.unity3d
+*.asset
+*.resourceFile
+
+bin/
+obj/
+*.user
+.vs/
+.idea/
+.DS_Store
+extracted/
