@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using Silk.NET.Input;
 using Uwp.Backend.SilkGL.Window;
 using Uwp.Cli;
+using Uwp.Runtime.Player;
 using UnityEngine;
 
 namespace Uwp.Formats.Tests;
@@ -43,8 +44,6 @@ public class SilkWindowTests
     [InlineData(Key.ControlRight, KeyCode.RightControl)]
     [InlineData(Key.AltLeft, KeyCode.LeftAlt)]
     [InlineData(Key.AltRight, KeyCode.RightAlt)]
-    [InlineData(Key.SuperLeft, KeyCode.LeftCommand)]
-    [InlineData(Key.SuperRight, KeyCode.RightCommand)]
     [InlineData(Key.Apostrophe, KeyCode.Quote)]
     [InlineData(Key.GraveAccent, KeyCode.BackQuote)]
     [InlineData(Key.BackSlash, KeyCode.Backslash)]
@@ -56,6 +55,15 @@ public class SilkWindowTests
     public void SilkKeysMapToUnityKeyCodes(Key key, KeyCode expected)
     {
         Assert.Equal(expected, SilkKeyMap.ToKeyCode(key));
+    }
+
+    [Fact]
+    public void SuperKeysMapToPlatformAppropriateUnityKeyCodes()
+    {
+        Assert.Equal(KeyCode.LeftWindows, SilkKeyMap.ToKeyCode(Key.SuperLeft, isWindows: true));
+        Assert.Equal(KeyCode.RightWindows, SilkKeyMap.ToKeyCode(Key.SuperRight, isWindows: true));
+        Assert.Equal(KeyCode.LeftCommand, SilkKeyMap.ToKeyCode(Key.SuperLeft, isWindows: false));
+        Assert.Equal(KeyCode.RightCommand, SilkKeyMap.ToKeyCode(Key.SuperRight, isWindows: false));
     }
 
     [Theory]
@@ -188,6 +196,86 @@ public class SilkWindowTests
     }
 
     [Fact]
+    public void ReleaseAllBeforeCaptureClearsPendingPresses()
+    {
+        var src = new WindowInputSource();
+        src.KeyDown(KeyCode.W);
+        src.ReleaseAll();
+        src.Capture();
+        Assert.False(src.IsKeyHeld(KeyCode.W), "focus loss before Capture must not deliver a stale press");
+    }
+
+    [Fact]
+    public void ShimVirtualAxesAndMouseYFollowUnityConventions()
+    {
+        var src = new WindowInputSource();
+        try
+        {
+            Input.SetSource(src);
+            Input.ClearState();
+            Time.BeginFrame(0.1f);
+
+            // Key-driven virtual axes (Horizontal / Vertical / Fire1).
+            src.KeyDown(KeyCode.D);
+            src.KeyDown(KeyCode.W);
+            src.KeyDown(KeyCode.Mouse0);
+            src.MouseMoved(100, 100);
+            src.Capture();
+            Input.BeginFrame();
+
+            Assert.Equal(1f, Input.GetAxisRaw("Horizontal"));
+            Assert.Equal(1f, Input.GetAxisRaw("Vertical"));
+            Assert.True(Input.GetButton("Fire1"));
+
+            // Moving mouse UP in top-left window coordinates (y decreases: 100 -> 80) must give positive Mouse Y.
+            src.MouseMoved(115, 80);
+            src.Scrolled(2f);
+            src.Capture();
+            Input.BeginFrame();
+
+            Assert.Equal(15f, Input.GetAxisRaw("Mouse X"));
+            Assert.Equal(20f, Input.GetAxisRaw("Mouse Y"));
+            Assert.Equal(2f, Input.GetAxisRaw("Mouse ScrollWheel"));
+
+            // Moving mouse DOWN (y increases: 80 -> 110) must give negative Mouse Y.
+            src.MouseMoved(115, 110);
+            src.Capture();
+            Input.BeginFrame();
+
+            Assert.Equal(-30f, Input.GetAxisRaw("Mouse Y"));
+        }
+        finally
+        {
+            Input.SetSource(null);
+            Input.ClearState();
+        }
+    }
+
+    [Fact]
+    public void InputClearStateClearsHeldKeysAfterSourceDetaches()
+    {
+        var src = new WindowInputSource();
+        try
+        {
+            Input.SetSource(src);
+            src.KeyDown(KeyCode.E);
+            src.Capture();
+            Input.BeginFrame();
+            Assert.True(Input.GetKey(KeyCode.E));
+
+            Input.SetSource(null);
+            Input.ClearState();
+            Assert.False(Input.GetKey(KeyCode.E));
+            Assert.False(Input.anyKey);
+        }
+        finally
+        {
+            Input.SetSource(null);
+            Input.ClearState();
+        }
+    }
+
+    [Fact]
     public void ShimInputReportsPressAndReleaseEdgesFromTheSource()
     {
         var src = new WindowInputSource();
@@ -277,6 +365,92 @@ public class SilkWindowTests
         Assert.Throws<ArgumentException>(() => PngWriter.Write(ms, 2, 2, new byte[4]));
     }
 
+    [Fact]
+    public void PngWriterPreservesExistingFileWhenValidationFails()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "uwp-png-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string path = Path.Combine(dir, "existing.png");
+            byte[] sentinel = { 1, 2, 3, 4, 5 };
+            File.WriteAllBytes(path, sentinel);
+
+            Assert.Throws<ArgumentException>(() => PngWriter.Write(path, 2, 2, new byte[4]));
+            Assert.Equal(sentinel, File.ReadAllBytes(path));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void PngWriterWritesAtomicallyAndRejectsSymlinkDestination()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "uwp-png-sym-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string target = Path.Combine(dir, "target.txt");
+            byte[] sentinel = Encoding.UTF8.GetBytes("do-not-overwrite");
+            File.WriteAllBytes(target, sentinel);
+
+            string link = Path.Combine(dir, "link.png");
+            try
+            {
+                File.CreateSymbolicLink(link, target);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Windows without developer mode / SeCreateSymbolicLinkPrivilege.
+                return;
+            }
+            catch (IOException)
+            {
+                return;
+            }
+
+            byte[] rgba = new byte[16];
+            Assert.Throws<IOException>(() => PngWriter.Write(link, 2, 2, rgba));
+            Assert.Equal(sentinel, File.ReadAllBytes(target));
+
+            // Normal path writes cleanly and leaves no temp files behind.
+            string outPath = Path.Combine(dir, "ok.png");
+            PngWriter.Write(outPath, 2, 2, rgba);
+            Assert.True(File.Exists(outPath));
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void GlWindowHostValidatesOptions()
+    {
+        var loop = new PlayerLoop(new PlayerOptions());
+        Assert.Throws<ArgumentOutOfRangeException>(() => new GlWindowHost(loop, new GlWindowOptions { Frames = -1 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new GlWindowHost(loop, new GlWindowOptions { Width = GlWindowHost.MaxDimension + 1 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new GlWindowHost(loop, new GlWindowOptions { Height = GlWindowHost.MaxDimension + 1 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new GlWindowHost(loop, new GlWindowOptions { Width = 0 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new GlWindowHost(loop, new GlWindowOptions { TargetFps = 0 }));
+    }
+
+    [Theory]
+    [InlineData(960, 600, 1920, 1200, 2f, 2f)]
+    [InlineData(800, 600, 800, 600, 1f, 1f)]
+    [InlineData(0, 600, 1920, 1200, 1f, 2f)]
+    [InlineData(960, 600, 0, 0, 1f, 1f)]
+    public void ComputeHiDpiScaleReturnsFramebufferToWindowRatio(
+        int winW, int winH, int fbW, int fbH, float expectedX, float expectedY)
+    {
+        (float sx, float sy) = GlWindowHost.ComputeHiDpiScale(winW, winH, fbW, fbH);
+        Assert.Equal(expectedX, sx);
+        Assert.Equal(expectedY, sy);
+    }
+
     private static byte[] ReadChunk(byte[] png, string type)
     {
         int i = 8;
@@ -304,20 +478,59 @@ public class SilkWindowTests
         using var err2 = new StringWriter();
         Assert.Equal(1, CliApp.Run(new[] { "play", "x.unity3d", "--frames" }, outw, err2));
         Assert.Contains("needs a value", err2.ToString());
+
+        using var err3 = new StringWriter();
+        Assert.Equal(1, CliApp.Run(new[] { "screenshot", "x.unity3d", "--width", "99999", "--height", "99999" }, outw, err3));
+        Assert.Contains("out of range", err3.ToString());
+
+        using var helpOut = new StringWriter();
+        using var helpErr = new StringWriter();
+        Assert.Equal(0, CliApp.Run(new[] { "--help" }, helpOut, helpErr));
+        string help = helpOut.ToString();
+        Assert.Contains("uwp play <bundle.unity3d> [--level N] [--width W] [--height H] [--fps N] [--frames N] [--verbose]", help);
+        Assert.Contains("uwp screenshot <bundle.unity3d> [--frames N] [-o out.png] [--level N] [--width W] [--height H] [--fps N] [--verbose]", help);
+    }
+
+    [Fact]
+    public void ScreenshotCommandRejectsSymlinkOutput()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "uwp-cli-sym-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string target = Path.Combine(dir, "victim.txt");
+            File.WriteAllText(target, "keep");
+            string link = Path.Combine(dir, "shot.png");
+            try
+            {
+                File.CreateSymbolicLink(link, target);
+            }
+            catch (UnauthorizedAccessException) { return; }
+            catch (IOException) { return; }
+
+            using var outw = new StringWriter();
+            using var err = new StringWriter();
+            int code = CliApp.Run(new[] { "screenshot", "missing.unity3d", "-o", link }, outw, err);
+            Assert.Equal(1, code);
+            Assert.Contains("symbolic link", err.ToString());
+            Assert.Equal("keep", File.ReadAllText(target));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
     }
 
     // ---- offscreen GL readback ----
     // GLFW/Cocoa must run on the process main thread, and xunit runs tests off it (a test-thread
     // GLFW init deadlocks). So the GL check runs the real `uwp screenshot` in a child process, whose
     // main thread is the CLI's. It needs a local bundle (testdata is never committed) and a GL 3.3 core context;
-    // it returns without asserting when either is missing.
+    // when the bundle is absent, the custom FactAttribute marks the test as Skipped in xUnit.
 
-    [Fact]
+    [RequiresSlenderBundleFact]
     public async Task OffscreenScreenshotOfBundleIsUniformOpaqueFrame()
     {
-        string? root = FindRepoRoot();
-        string? bundle = root is null ? null : Path.Combine(root, "testdata", "slender-eight-pages.unity3d");
-        if (bundle is null || !File.Exists(bundle)) return;
+        string bundle = FindSlenderBundle()!;
 
         string uwpDll = typeof(CliApp).Assembly.Location;
         string dir = Path.Combine(Path.GetTempPath(), "uwp-silk-tests-" + Guid.NewGuid().ToString("N"));
@@ -352,9 +565,8 @@ public class SilkWindowTests
             string err = await stderrTask;
             if (proc.ExitCode != 0)
             {
-                // No usable OpenGL 3.3 core context (headless CI, no display): nothing to verify.
-                if (err.Contains("GLFW", StringComparison.OrdinalIgnoreCase) || err.Contains("OpenGL", StringComparison.OrdinalIgnoreCase)
-                    || err.Contains("Platform", StringComparison.OrdinalIgnoreCase))
+                // No usable OpenGL 3.3 core context (headless environment without a display).
+                if (IsHeadlessGlUnavailable(err))
                     return;
                 Assert.Fail($"uwp screenshot failed ({proc.ExitCode}): {err} {await stdoutTask}");
             }
@@ -379,14 +591,33 @@ public class SilkWindowTests
         }
     }
 
-    private static string? FindRepoRoot()
+    private static bool IsHeadlessGlUnavailable(string stderr) =>
+        stderr.Contains("GLFW", StringComparison.OrdinalIgnoreCase)
+        || stderr.Contains("OpenGL", StringComparison.OrdinalIgnoreCase)
+        || stderr.Contains("GlfwException", StringComparison.OrdinalIgnoreCase)
+        || stderr.Contains("PlatformNotSupportedException", StringComparison.OrdinalIgnoreCase)
+        || stderr.Contains("DISPLAY", StringComparison.Ordinal);
+
+    private static string? FindSlenderBundle()
     {
         for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
         {
-            if (Directory.Exists(Path.Combine(dir.FullName, "testdata"))) return dir.FullName;
+            string candidate = Path.Combine(dir.FullName, "testdata", "slender-eight-pages.unity3d");
+            if (File.Exists(candidate)) return candidate;
         }
 
         return null;
+    }
+
+    private sealed class RequiresSlenderBundleFactAttribute : FactAttribute
+    {
+        public RequiresSlenderBundleFactAttribute()
+        {
+            if (FindSlenderBundle() is null)
+            {
+                Skip = "testdata/slender-eight-pages.unity3d is not present (game bundles are not committed).";
+            }
+        }
     }
 
     /// <summary>Decodes the 8-bit RGBA PNG this encoder writes (filter 0 rows only).</summary>

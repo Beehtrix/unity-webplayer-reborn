@@ -37,6 +37,13 @@ public sealed record GlWindowOptions
 
 public sealed record GlRunResult(int FramesRun, bool QuitRequested, string? ScreenshotPath, int FramebufferWidth, int FramebufferHeight);
 
+/// <summary>Thrown when the OpenGL window, context, or offscreen framebuffer cannot be initialized.</summary>
+public sealed class GlHostException : Exception
+{
+    public GlHostException(string message) : base(message) { }
+    public GlHostException(string message, Exception innerException) : base(message, innerException) { }
+}
+
 /// <summary>
 /// Owns the Silk.NET window and OpenGL 3.3 core (forward-compatible) context and drives the player:
 /// boot, then per frame: capture input, <see cref="PlayerLoop.Step"/>, <see cref="IGlFrameRenderer.RenderFrame"/>,
@@ -46,6 +53,12 @@ public sealed record GlRunResult(int FramesRun, bool QuitRequested, string? Scre
 /// </summary>
 public sealed class GlWindowHost
 {
+    /// <summary>Upper bound for requested window/offscreen dimensions in pixels.</summary>
+    public const int MaxDimension = 16384;
+
+    // UnityEngine.Input and UnityEngine.Screen are process-wide statics, so host runs are serialized.
+    private static readonly object s_runLock = new();
+
     private readonly PlayerLoop _loop;
     private readonly GlWindowOptions _options;
 
@@ -53,21 +66,27 @@ public sealed class GlWindowHost
     {
         _loop = loop ?? throw new ArgumentNullException(nameof(loop));
         _options = options ?? throw new ArgumentNullException(nameof(options));
-        if (options.Width <= 0 || options.Height <= 0)
-            throw new ArgumentOutOfRangeException(nameof(options), "Window size must be positive.");
+        if (options.Width <= 0 || options.Height <= 0 || options.Width > MaxDimension || options.Height > MaxDimension)
+            throw new ArgumentOutOfRangeException(nameof(options), $"Window size must be between 1 and {MaxDimension}.");
         if (options.TargetFps <= 0)
             throw new ArgumentOutOfRangeException(nameof(options), "TargetFps must be positive.");
+        if (options.Frames is < 0)
+            throw new ArgumentOutOfRangeException(nameof(options), "Frames must be non-negative.");
     }
 
     /// <summary>
     /// Boots <paramref name="level"/> of <paramref name="loader"/> and runs it. Throws
     /// <see cref="PlayerBootException"/> if the level cannot load (before any window is created).
+    /// Concurrent runs in the same process are serialized so shared shim state is never interleaved.
     /// </summary>
     public GlRunResult Run(ISceneLoader loader, int level = 0)
     {
         ArgumentNullException.ThrowIfNull(loader);
-        _loop.Boot(loader, level);
-        return _options.Offscreen ? RunOffscreen() : RunWindowed();
+        lock (s_runLock)
+        {
+            _loop.Boot(loader, level);
+            return _options.Offscreen ? RunOffscreen() : RunWindowed();
+        }
     }
 
     // ---- windowed ----
@@ -75,14 +94,21 @@ public sealed class GlWindowHost
     private GlRunResult RunWindowed()
     {
         IWindow window = CreateWindow(offscreen: false);
+        IInputContext? input = null;
+        IScreenHost previousScreenHost = Screen.Host;
         try
         {
-            window.Initialize();
+            InitializeWindow(window);
 
-            var (gl, input, source) = SetUpWindow(window);
-            using var session = new RenderSession(gl, window.FramebufferSize.X, window.FramebufferSize.Y);
+            GL gl;
+            WindowInputSource source;
+            (gl, input, source) = SetUpWindow(window);
 
-            Screen.SetSize(window.Size.X, window.Size.Y);
+            Vector2D<int> fbSize = EffectiveFramebufferSize(window);
+            using var session = new RenderSession(gl, fbSize.X, fbSize.Y);
+
+            Screen.Host = new WindowScreenHost(window, input, offscreen: false);
+            Screen.SetSize(fbSize.X, fbSize.Y);
             Input.SetSource(source);
 
             var period = TimeSpan.FromSeconds(1.0 / _options.TargetFps);
@@ -90,21 +116,22 @@ public sealed class GlWindowHost
             TimeSpan nextDue = period;
             int frames = 0;
             int maxFrames = _options.Frames ?? int.MaxValue;
-            Vector2D<int> lastSize = window.Size;
+            Vector2D<int> lastFbSize = fbSize;
 
             while (!window.IsClosing && frames < maxFrames && !_loop.QuitRequested)
             {
                 window.DoEvents();
                 if (window.IsClosing) break;
 
-                if (window.Size != lastSize)
+                fbSize = EffectiveFramebufferSize(window);
+                if (fbSize != lastFbSize)
                 {
-                    lastSize = window.Size;
-                    Screen.SetSize(lastSize.X, lastSize.Y);
+                    lastFbSize = fbSize;
+                    Screen.SetSize(fbSize.X, fbSize.Y);
                 }
 
-                session.Ctx.FramebufferWidth = window.FramebufferSize.X;
-                session.Ctx.FramebufferHeight = window.FramebufferSize.Y;
+                session.Ctx.FramebufferWidth = fbSize.X;
+                session.Ctx.FramebufferHeight = fbSize.Y;
 
                 source.Capture();
                 _loop.Step();
@@ -119,7 +146,10 @@ public sealed class GlWindowHost
         }
         finally
         {
+            Screen.Host = previousScreenHost;
             Input.SetSource(null);
+            Input.ClearState();
+            input?.Dispose();
             window.Dispose();
         }
     }
@@ -146,13 +176,19 @@ public sealed class GlWindowHost
     private GlRunResult RunOffscreen()
     {
         IWindow window = CreateWindow(offscreen: true);
+        IInputContext? input = null;
+        IScreenHost previousScreenHost = Screen.Host;
         try
         {
-            window.Initialize();
-            var (gl, _, source) = SetUpWindow(window);
+            InitializeWindow(window);
+
+            GL gl;
+            WindowInputSource source;
+            (gl, input, source) = SetUpWindow(window);
 
             int width = _options.Width;
             int height = _options.Height;
+            Screen.Host = new WindowScreenHost(window, input, offscreen: true);
             Screen.SetSize(width, height);
             Input.SetSource(source);
 
@@ -188,7 +224,10 @@ public sealed class GlWindowHost
         }
         finally
         {
+            Screen.Host = previousScreenHost;
             Input.SetSource(null);
+            Input.ClearState();
+            input?.Dispose();
             window.Dispose();
         }
     }
@@ -202,12 +241,50 @@ public sealed class GlWindowHost
             Size = new Vector2D<int>(_options.Width, _options.Height),
             Title = _options.Title,
             IsVisible = !offscreen,
+            // VSync is intentionally disabled for M3; windowed mode uses fixed-rate Thread.Sleep pacing in Pace().
             VSync = false,
             ShouldSwapAutomatically = false,
             API = new GraphicsAPI(ContextAPI.OpenGL, ContextProfile.Core, ContextFlags.ForwardCompatible, new APIVersion(3, 3)),
         };
 
-        return Silk.NET.Windowing.Window.Create(options);
+        try
+        {
+            return Silk.NET.Windowing.Window.Create(options);
+        }
+        catch (Exception ex) when (ex is not GlHostException and not ArgumentException)
+        {
+            throw new GlHostException($"Failed to create OpenGL window: {ex.Message}", ex);
+        }
+    }
+
+    private static void InitializeWindow(IWindow window)
+    {
+        try
+        {
+            window.Initialize();
+        }
+        catch (Exception ex) when (ex is not GlHostException and not ArgumentException)
+        {
+            throw new GlHostException($"Failed to initialize OpenGL window: {ex.Message}", ex);
+        }
+    }
+
+    private static Vector2D<int> EffectiveFramebufferSize(IWindow window)
+    {
+        Vector2D<int> fb = window.FramebufferSize;
+        return fb.X > 0 && fb.Y > 0 ? fb : window.Size;
+    }
+
+    /// <summary>
+    /// Computes the HiDPI ratio from window points to framebuffer pixels.
+    /// Returns (1, 1) when either size is non-positive.
+    /// </summary>
+    internal static (float ScaleX, float ScaleY) ComputeHiDpiScale(
+        int windowWidth, int windowHeight, int framebufferWidth, int framebufferHeight)
+    {
+        float sx = windowWidth > 0 && framebufferWidth > 0 ? (float)framebufferWidth / windowWidth : 1f;
+        float sy = windowHeight > 0 && framebufferHeight > 0 ? (float)framebufferHeight / windowHeight : 1f;
+        return (sx, sy);
     }
 
     private static (GL Gl, IInputContext Input, WindowInputSource Source) SetUpWindow(IWindow window)
@@ -215,29 +292,96 @@ public sealed class GlWindowHost
         GL gl = GL.GetApi(window);
 
         IInputContext input = window.CreateInput();
-        var source = new WindowInputSource();
-
-        foreach (IKeyboard keyboard in input.Keyboards)
+        try
         {
-            keyboard.KeyDown += (_, key, _) => source.KeyDown(SilkKeyMap.ToKeyCode(key));
-            keyboard.KeyUp += (_, key, _) => source.KeyUp(SilkKeyMap.ToKeyCode(key));
-            keyboard.KeyChar += (_, c) => source.TextTyped(c);
+            var source = new WindowInputSource();
+
+            foreach (IKeyboard keyboard in input.Keyboards)
+            {
+                keyboard.KeyDown += (_, key, _) => source.KeyDown(SilkKeyMap.ToKeyCode(key));
+                keyboard.KeyUp += (_, key, _) => source.KeyUp(SilkKeyMap.ToKeyCode(key));
+                keyboard.KeyChar += (_, c) => source.TextTyped(c);
+            }
+
+            foreach (IMouse mouse in input.Mice)
+            {
+                mouse.MouseMove += (_, pos) =>
+                {
+                    (float sx, float sy) = ComputeHiDpiScale(
+                        window.Size.X, window.Size.Y, window.FramebufferSize.X, window.FramebufferSize.Y);
+                    source.MouseMoved(pos.X * sx, pos.Y * sy);
+                };
+                mouse.MouseDown += (_, button) => source.KeyDown(SilkKeyMap.ToMouseKeyCode(button));
+                mouse.MouseUp += (_, button) => source.KeyUp(SilkKeyMap.ToMouseKeyCode(button));
+                mouse.Scroll += (_, wheel) => source.Scrolled(wheel.Y);
+            }
+
+            window.FocusChanged += focused =>
+            {
+                if (!focused) source.ReleaseAll();
+            };
+
+            return (gl, input, source);
+        }
+        catch
+        {
+            input.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Forwards <see cref="Screen"/> resolution, fullscreen, and cursor requests to the Silk.NET window.</summary>
+    internal sealed class WindowScreenHost : IScreenHost
+    {
+        private readonly IWindow _window;
+        private readonly IInputContext _input;
+        private readonly bool _offscreen;
+        private bool _showCursor = true;
+        private bool _lockCursor;
+
+        public WindowScreenHost(IWindow window, IInputContext input, bool offscreen)
+        {
+            _window = window;
+            _input = input;
+            _offscreen = offscreen;
         }
 
-        foreach (IMouse mouse in input.Mice)
+        public void SetResolution(int width, int height, bool fullScreen)
         {
-            mouse.MouseMove += (_, pos) => source.MouseMoved(pos.X, pos.Y);
-            mouse.MouseDown += (_, button) => source.KeyDown(SilkKeyMap.ToMouseKeyCode(button));
-            mouse.MouseUp += (_, button) => source.KeyUp(SilkKeyMap.ToMouseKeyCode(button));
-            mouse.Scroll += (_, wheel) => source.Scrolled(wheel.Y);
+            if (_offscreen || width <= 0 || height <= 0) return;
+            _window.WindowState = fullScreen ? WindowState.Fullscreen : WindowState.Normal;
+            _window.Size = new Vector2D<int>(width, height);
         }
 
-        window.FocusChanged += focused =>
+        public void SetFullScreen(bool fullScreen)
         {
-            if (!focused) source.ReleaseAll();
-        };
+            if (_offscreen) return;
+            _window.WindowState = fullScreen ? WindowState.Fullscreen : WindowState.Normal;
+        }
 
-        return (gl, input, source);
+        public void SetShowCursor(bool show)
+        {
+            _showCursor = show;
+            ApplyCursorMode();
+        }
+
+        public void SetLockCursor(bool locked)
+        {
+            _lockCursor = locked;
+            ApplyCursorMode();
+        }
+
+        private void ApplyCursorMode()
+        {
+            if (_offscreen) return;
+            CursorMode mode = _lockCursor
+                ? CursorMode.Disabled
+                : (_showCursor ? CursorMode.Normal : CursorMode.Hidden);
+            foreach (IMouse mouse in _input.Mice)
+            {
+                mouse.Cursor.CursorMode = mode;
+            }
+        }
     }
 
     /// <summary>
@@ -287,6 +431,13 @@ public sealed class GlWindowHost
             _width = width;
             _height = height;
 
+            _gl.GetInteger(GetPName.MaxRenderbufferSize, out int maxRenderbufferSize);
+            if (maxRenderbufferSize > 0 && (width > maxRenderbufferSize || height > maxRenderbufferSize))
+            {
+                throw new GlHostException(
+                    $"Requested offscreen size {width}x{height} exceeds GL_MAX_RENDERBUFFER_SIZE ({maxRenderbufferSize}).");
+            }
+
             _color = _gl.GenRenderbuffer();
             _gl.BindRenderbuffer(RenderbufferTarget.Renderbuffer, _color);
             _gl.RenderbufferStorage(RenderbufferTarget.Renderbuffer, InternalFormat.Rgba8, (uint)width, (uint)height);
@@ -305,7 +456,10 @@ public sealed class GlWindowHost
 
             GLEnum status = _gl.CheckFramebufferStatus(FramebufferTarget.Framebuffer);
             if (status != GLEnum.FramebufferComplete)
-                throw new InvalidOperationException($"Offscreen framebuffer incomplete: {status}");
+            {
+                Dispose();
+                throw new GlHostException($"Offscreen framebuffer incomplete: {status}");
+            }
         }
 
         public void Bind()

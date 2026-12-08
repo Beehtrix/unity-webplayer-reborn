@@ -18,20 +18,52 @@ public static class PngWriter
 
     private static readonly uint[] CrcTable = BuildCrcTable();
 
-    /// <summary>Encodes top-to-bottom RGBA rows (4 bytes per pixel, row-major) as a PNG file.</summary>
+    /// <summary>
+    /// Encodes top-to-bottom RGBA rows (4 bytes per pixel, row-major) as a PNG file.
+    /// Validates inputs first, refuses symbolic-link destinations, writes to a sibling temporary file,
+    /// and atomically moves it into place so a failed write never truncates an existing file.
+    /// </summary>
     public static void Write(string path, int width, int height, ReadOnlySpan<byte> rgba)
     {
-        using FileStream fs = File.Create(path);
-        Write(fs, width, height, rgba);
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        ValidateImage(width, height, rgba);
+
+        string fullPath = Path.GetFullPath(path);
+        RejectSymlink(fullPath);
+
+        string dir = Path.GetDirectoryName(fullPath)
+            ?? throw new ArgumentException($"Cannot determine directory for path '{path}'.", nameof(path));
+        string tempPath = Path.Combine(dir, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+
+        bool moved = false;
+        try
+        {
+            using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                Write(fs, width, height, rgba);
+                fs.Flush();
+            }
+
+            RejectSymlink(fullPath);
+            File.Move(tempPath, fullPath, overwrite: true);
+            moved = true;
+        }
+        finally
+        {
+            if (!moved)
+            {
+                try { File.Delete(tempPath); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
     }
 
     public static void Write(Stream output, int width, int height, ReadOnlySpan<byte> rgba)
     {
         ArgumentNullException.ThrowIfNull(output);
-        if (width <= 0 || height <= 0) throw new ArgumentOutOfRangeException(nameof(width), "Image size must be positive.");
+        ValidateImage(width, height, rgba);
         long rowBytes = (long)width * 4;
-        if (rgba.Length != rowBytes * height)
-            throw new ArgumentException($"Expected {rowBytes * height} bytes of RGBA data, got {rgba.Length}.", nameof(rgba));
 
         // Scanlines: filter byte 0 (None) followed by the row.
         var raw = new byte[(rowBytes + 1) * height];
@@ -66,6 +98,22 @@ public static class PngWriter
         WriteChunk(output, "IHDR", ihdr);
         WriteChunk(output, "IDAT", compressed);
         WriteChunk(output, "IEND", Array.Empty<byte>());
+    }
+
+    internal static void RejectSymlink(string path)
+    {
+        var info = new FileInfo(path);
+        if (info.LinkTarget is not null || (info.Exists && (info.Attributes & FileAttributes.ReparsePoint) != 0))
+            throw new IOException($"Refusing to write PNG to symbolic link: {path}");
+    }
+
+    private static void ValidateImage(int width, int height, ReadOnlySpan<byte> rgba)
+    {
+        if (width <= 0 || height <= 0)
+            throw new ArgumentOutOfRangeException(nameof(width), "Image size must be positive.");
+        long rowBytes = (long)width * 4;
+        if (rgba.Length != rowBytes * height)
+            throw new ArgumentException($"Expected {rowBytes * height} bytes of RGBA data, got {rgba.Length}.", nameof(rgba));
     }
 
     private static void WriteChunk(Stream output, string type, byte[] data)

@@ -12,7 +12,9 @@ namespace Uwp.Backend.SilkGL.Window;
 public static class SilkKeyMap
 {
     /// <summary>Maps a Silk keyboard key to a Unity <see cref="KeyCode"/>.</summary>
-    public static KeyCode ToKeyCode(Key key)
+    public static KeyCode ToKeyCode(Key key) => ToKeyCode(key, OperatingSystem.IsWindows());
+
+    internal static KeyCode ToKeyCode(Key key, bool isWindows)
     {
         switch (key)
         {
@@ -75,8 +77,8 @@ public static class SilkKeyMap
             Key.ControlRight => KeyCode.RightControl,
             Key.AltLeft => KeyCode.LeftAlt,
             Key.AltRight => KeyCode.RightAlt,
-            Key.SuperLeft => KeyCode.LeftCommand,
-            Key.SuperRight => KeyCode.RightCommand,
+            Key.SuperLeft => isWindows ? KeyCode.LeftWindows : KeyCode.LeftCommand,
+            Key.SuperRight => isWindows ? KeyCode.RightWindows : KeyCode.RightCommand,
             Key.Menu => KeyCode.Menu,
 
             _ => KeyCode.None,

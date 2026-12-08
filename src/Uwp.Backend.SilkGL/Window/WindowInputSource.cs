@@ -46,7 +46,7 @@ internal sealed class WindowInputSource : IInputSource
         lock (_sync) { _down.Remove(key); }
     }
 
-    /// <summary>Mouse position in window points, top-left origin.</summary>
+    /// <summary>Mouse position in framebuffer pixels, top-left origin.</summary>
     public void MouseMoved(float x, float y)
     {
         lock (_sync)
@@ -78,7 +78,11 @@ internal sealed class WindowInputSource : IInputSource
     /// <summary>Releases every key (e.g. when the window loses focus), so nothing stays stuck down.</summary>
     public void ReleaseAll()
     {
-        lock (_sync) { _down.Clear(); }
+        lock (_sync)
+        {
+            _down.Clear();
+            _pressedSince.Clear();
+        }
     }
 
     /// <summary>Freezes the state the next PlayerLoop step will observe.</summary>
@@ -86,9 +90,9 @@ internal sealed class WindowInputSource : IInputSource
     {
         lock (_sync)
         {
-            var held = new HashSet<KeyCode>(_down);
-            held.UnionWith(_pressedSince);
-            _snapHeld = held;
+            _snapHeld.Clear();
+            _snapHeld.UnionWith(_down);
+            _snapHeld.UnionWith(_pressedSince);
             _pressedSince.Clear();
 
             _snapMouseX = _mouseX;

@@ -12,12 +12,16 @@ using Uwp.Runtime.Player;
 namespace Uwp.Cli;
 
 /// <summary>
-/// Implements <c>uwp play &lt;bundle.unity3d&gt; [--level N] [--width W] [--height H] [--fps N] [--verbose]</c>:
+/// Implements <c>uwp play &lt;bundle.unity3d&gt; [--level N] [--width W] [--height H] [--fps N] [--frames N] [--verbose]</c>:
 /// opens a window (OpenGL 3.3 core) and runs the level at a fixed 60 Hz until the window closes or the game quits.
+/// <para>
+/// Security note: managed game assemblies from the bundle execute in-process with the caller's privileges
+/// (<see cref="GameAssemblyLoadContext"/> provides assembly isolation, not an OS sandbox). Only run trusted bundles.
+/// </para>
 /// </summary>
 public static class PlayCommand
 {
-    public const string Usage = "uwp play <bundle.unity3d> [--level N] [--width W] [--height H] [--fps N] [--verbose]";
+    public const string Usage = "uwp play <bundle.unity3d> [--level N] [--width W] [--height H] [--fps N] [--frames N] [--verbose]";
 
     public static int Run(string[] args, TextWriter stdout, TextWriter stderr)
     {
@@ -30,12 +34,13 @@ public static class PlayCommand
             return 1;
         }
 
-        return Execute(parsed, stdout, stderr, offscreen: false);
+        return Execute(parsed, stdout, stderr, offscreen: false, out _);
     }
 
     /// <summary>Shared by <c>play</c> and <c>screenshot</c>.</summary>
-    internal static int Execute(PlayerArgs a, TextWriter stdout, TextWriter stderr, bool offscreen)
+    internal static int Execute(PlayerArgs a, TextWriter stdout, TextWriter stderr, bool offscreen, out GlRunResult? runResult)
     {
+        runResult = null;
         if (!File.Exists(a.BundlePath))
         {
             stderr.WriteLine($"Error: bundle not found: {a.BundlePath}");
@@ -73,7 +78,13 @@ public static class PlayCommand
             stderr.WriteLine($"Error: boot failed: {ex.Message}");
             return 1;
         }
+        catch (GlHostException ex)
+        {
+            stderr.WriteLine($"Error: {ex.Message}");
+            return 1;
+        }
 
+        runResult = result;
         if (!offscreen)
         {
             stdout.WriteLine($"Played {result.FramesRun} frame(s)" + (result.QuitRequested ? " (game quit)" : string.Empty));
@@ -86,6 +97,8 @@ public static class PlayCommand
 /// <summary>Opens a bundle and builds the scene loader exactly as <c>run-headless</c> does.</summary>
 internal sealed class OpenedBundle : IDisposable
 {
+    private bool _disposed;
+
     private OpenedBundle(BundleFile bundle, GameAssemblyLoadContext alc, SceneLoader loader)
     {
         Bundle = bundle;
@@ -100,6 +113,7 @@ internal sealed class OpenedBundle : IDisposable
     public static OpenedBundle Open(string path, Action<string>? log)
     {
         BundleFile bundle = BundleReader.Open(path);
+        GameAssemblyLoadContext? alc = null;
         try
         {
             // Denied entries (UnityEngine*, mscorlib, System*) are never read from the bundle.
@@ -109,18 +123,25 @@ internal sealed class OpenedBundle : IDisposable
                     : e.ReadAllBytes()))
                 .ToList();
 
-            var alc = new GameAssemblyLoadContext(entries);
+            alc = new GameAssemblyLoadContext(entries);
             var loader = new SceneLoader(bundle, alc, new MonoBehaviourHydrator(), log);
             return new OpenedBundle(bundle, alc, loader);
         }
         catch
         {
+            alc?.Unload();
             bundle.Dispose();
             throw;
         }
     }
 
-    public void Dispose() => Bundle.Dispose();
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        Bundle.Dispose();
+        Alc.Unload();
+    }
 }
 
 /// <summary>Option parsing shared by <c>play</c> and <c>screenshot</c>.</summary>
@@ -172,8 +193,8 @@ internal sealed class PlayerArgs
                     switch (arg)
                     {
                         case "--level" when n >= 0: parsed.Level = n; break;
-                        case "--width" when n > 0: parsed.Width = n; break;
-                        case "--height" when n > 0: parsed.Height = n; break;
+                        case "--width" when n > 0 && n <= GlWindowHost.MaxDimension: parsed.Width = n; break;
+                        case "--height" when n > 0 && n <= GlWindowHost.MaxDimension: parsed.Height = n; break;
                         case "--fps" when n > 0 && n <= 240: parsed.Fps = n; break;
                         case "--frames" when n >= 0: parsed.Frames = n; break;
                         default: return Fail($"{arg} value {n} is out of range.");
