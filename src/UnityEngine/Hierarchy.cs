@@ -65,4 +65,5 @@ namespace UnityEngine
     public partial class AsyncOperation : YieldInstruction { }
     public partial class GUISkin : ScriptableObject { }
     public partial class UnityException : System.Exception { }
+    public partial class ParticleAnimator : Component { }
 }
