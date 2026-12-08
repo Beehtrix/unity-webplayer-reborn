@@ -127,6 +127,41 @@ public class HostingTests
         return output.ToArray();
     }
 
+    /// <summary>
+    /// Emits a managed DLL that only references <c>UnityEngine.UI</c>: TypeRefs <c>Button</c> and <c>NoSuchWidget</c>, and
+    /// MemberRefs <c>Button::get_interactable()</c> (inherited from Selectable) and <c>Button::NoSuchWidgetMember()</c>.
+    /// </summary>
+    private static byte[] BuildUiProbeAssembly()
+    {
+        var mb = new MetadataBuilder();
+        mb.AddModule(0, mb.GetOrAddString("UiProbe.dll"), mb.GetOrAddGuid(Guid.NewGuid()), default, default);
+        mb.AddAssembly(mb.GetOrAddString("UiProbe"), new Version(1, 0, 0, 0), default, default, default, AssemblyHashAlgorithm.None);
+
+        AssemblyReferenceHandle ui = mb.AddAssemblyReference(
+            mb.GetOrAddString("UnityEngine.UI"), new Version(1, 0, 0, 0), default, default, default, default);
+
+        TypeReferenceHandle button = mb.AddTypeReference(ui, mb.GetOrAddString("UnityEngine.UI"), mb.GetOrAddString("Button"));
+        mb.AddTypeReference(ui, mb.GetOrAddString("UnityEngine.UI"), mb.GetOrAddString("NoSuchWidget"));
+
+        BlobHandle boolInstance = MethodSig(mb, instance: true, ret: r => r.Type().Boolean());
+        mb.AddMemberReference(button, mb.GetOrAddString("get_interactable"), boolInstance);
+        mb.AddMemberReference(button, mb.GetOrAddString("NoSuchWidgetMember"), boolInstance);
+
+        mb.AddTypeDefinition(
+            default,
+            default,
+            mb.GetOrAddString("<Module>"),
+            baseType: default,
+            fieldList: MetadataTokens.FieldDefinitionHandle(1),
+            methodList: MetadataTokens.MethodDefinitionHandle(1));
+
+        var root = new MetadataRootBuilder(mb);
+        var pe = new ManagedPEBuilder(new PEHeaderBuilder(imageCharacteristics: Characteristics.Dll), root, new BlobBuilder());
+        var output = new BlobBuilder();
+        pe.Serialize(output);
+        return output.ToArray();
+    }
+
     private static BlobHandle MethodSig(MetadataBuilder mb, bool instance, Action<ReturnTypeEncoder> ret)
     {
         var blob = new BlobBuilder();
@@ -175,6 +210,35 @@ public class HostingTests
         Assert.Contains(log, r => r.Decision == AssemblyResolutionDecision.ShimAlias);
         Assert.Contains(log, r => r.Decision == AssemblyResolutionDecision.HostBcl && r.Requested.StartsWith("mscorlib, Version=2.0.0.0", StringComparison.Ordinal));
         Assert.DoesNotContain(assemblies, a => a.GetName().Name == "mscorlib");
+    }
+
+    [Fact]
+    public void Alc_UnityEngineUi_BindsToUiShimAndIsDeniedFromBundle()
+    {
+        Assert.True(GameAssemblyLoadContext.IsDeniedEntryPath("Managed/UnityEngine.UI.dll"));
+
+        var alc = new GameAssemblyLoadContext(new (string, byte[])[]
+        {
+            ("Managed/UnityEngine.UI.dll", Array.Empty<byte>()), // denied by file name; bytes never parsed
+        });
+
+        Assembly ui = alc.LoadFromAssemblyName(new AssemblyName("UnityEngine.UI, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null"));
+
+        Assert.Same(GameAssemblyLoadContext.UiShimAssembly, ui);
+        Assert.Same(typeof(UnityEngine.UI.Graphic).Assembly, ui);
+        Assert.NotSame(GameAssemblyLoadContext.ShimAssembly, ui);
+        Assert.Contains(alc.ResolutionLog, r =>
+            r.Decision == AssemblyResolutionDecision.ShimAlias && r.Requested.StartsWith("UnityEngine.UI,", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Alc_UnshippedUnityEngineName_IsNotAliasedToTheShim()
+    {
+        var alc = new GameAssemblyLoadContext(Array.Empty<(string, byte[])>());
+
+        Assert.Throws<FileNotFoundException>(() => alc.LoadFromAssemblyName(new AssemblyName("UnityEngine.Cloud.Analytics")));
+        Assert.Contains(alc.ResolutionLog, r =>
+            r.Decision == AssemblyResolutionDecision.NotFound && r.Requested.StartsWith("UnityEngine.Cloud.Analytics,", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -239,6 +303,22 @@ public class HostingTests
         Assert.Equal(new[] { GameName }, noSuch.UsedBy);
 
         Assert.DoesNotContain(report.MissingMembers, m => m.Name == "ToString");
+        Assert.Empty(report.Errors);
+    }
+
+    [Fact]
+    public void CheckMetadata_ResolvesUnityEngineUiRefsAgainstUiShim()
+    {
+        ShimBindingReport report = ShimBindingChecker.CheckMetadata(new[] { ("Managed/UiProbe.dll", BuildUiProbeAssembly()) });
+
+        Assert.Equal(2, report.Counts.UnityTypeRefs);       // UnityEngine.UI.Button, UnityEngine.UI.NoSuchWidget
+        Assert.Equal(1, report.Counts.MissingTypeRefs);
+        Assert.Equal(2, report.Counts.UnityMemberRefs);
+        Assert.Equal(1, report.Counts.ResolvedMemberRefs);  // get_interactable, inherited from Selectable
+        Assert.Equal(1, report.Counts.MissingMemberRefs);
+
+        Assert.Equal("UnityEngine.UI.NoSuchWidget", Assert.Single(report.MissingTypes).TypeName);
+        Assert.Equal("NoSuchWidgetMember", Assert.Single(report.MissingMembers).Name);
         Assert.Empty(report.Errors);
     }
 
@@ -364,6 +444,36 @@ public class HostingTests
     // ---------------------------------------------------------------------
     // Real bundles (skipped when testdata/ is absent)
     // ---------------------------------------------------------------------
+
+    [SkippableTheory]
+    [InlineData("funkypotato.com__gamez__adventure-capitalist-in-space.unity3d")]   // ships UnityEngine.UI.dll (#84)
+    [InlineData("pdl.warnerbros.com__wbol__us__manfromuncle__3dgame__game.unity3d")] // ships UnityEngine.UI.dll (#84)
+    public void RealBundle_UiBundles_HaveNoMissingUnityEngineUiMembers(string bundle)
+    {
+        string path = TestBundles.Require(bundle);
+
+        var entries = new List<(string Name, byte[] Data)>();
+        using (BundleFile file = BundleReader.Open(path))
+        {
+            foreach (BundleEntry entry in file.Entries.Where(e => e.Path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)))
+            {
+                byte[] data = GameAssemblyLoadContext.IsDeniedEntryPath(entry.Path) ? Array.Empty<byte>() : entry.ReadAllBytes();
+                entries.Add((entry.Path, data));
+            }
+        }
+
+        ShimCheckResult result = ShimBindingChecker.Run(entries);
+
+        static bool IsUiName(string name) =>
+            name.StartsWith("UnityEngine.UI.", StringComparison.Ordinal) || name.StartsWith("UnityEngine.EventSystems.", StringComparison.Ordinal);
+
+        Assert.DoesNotContain(result.Binding.MissingTypes, t => IsUiName(t.TypeName));
+        Assert.DoesNotContain(result.Binding.MissingMembers, m => IsUiName(m.TypeName));
+        Assert.DoesNotContain(result.ResolutionLog, r =>
+            r.Requested.StartsWith("UnityEngine.UI,", StringComparison.Ordinal) && r.Decision == AssemblyResolutionDecision.NotFound);
+        Assert.DoesNotContain(result.ResolutionLog, r =>
+            r.Decision == AssemblyResolutionDecision.BundleLoaded && r.Reason.Contains("UnityEngine.UI.dll", StringComparison.Ordinal));
+    }
 
     [SkippableTheory]
     [InlineData("tropical-skiing.unity3d")]          // ships Unity's own UnityEngine.dll and mscorlib.dll

@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\UnityEngine\UnityEngine.csproj" />
+    <ProjectReference Include="..\..\src\UnityEngine.UI\UnityEngine.UI.csproj" />
     <ProjectReference Include="..\..\src\Uwp.Runtime\Uwp.Runtime.csproj" />
   </ItemGroup>
 

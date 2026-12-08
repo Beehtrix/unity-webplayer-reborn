@@ -92,9 +92,23 @@ public static class ShimBindingChecker
         ArgumentNullException.ThrowIfNull(entries);
 
         var context = new GameAssemblyLoadContext(entries);
-        IReadOnlyList<Assembly> assemblies = context.GameAssemblies;
-        ShimBindingReport binding = CheckMetadata(context.LoadedBundleImages.Select(i => (i.EntryPath, i.Data)));
-        PrepareReport prepare = CheckPrepared(assemblies);
+
+        // The metadata scan reads bytes, so it runs even when a game assembly cannot load (e.g. a missing non-shipped Unity assembly).
+        ShimBindingReport binding = CheckMetadata(context.AcceptedBundleImages.Select(i => (i.EntryPath, i.Data)));
+
+        IReadOnlyList<Assembly> assemblies;
+        PrepareReport prepare;
+        try
+        {
+            assemblies = context.GameAssemblies;
+            prepare = CheckPrepared(assemblies);
+        }
+        catch (Exception ex) when (ex is FileLoadException or FileNotFoundException or BadImageFormatException or TypeLoadException)
+        {
+            assemblies = Array.Empty<Assembly>();
+            prepare = new PrepareReport(0, 0, 0, Array.Empty<PrepareFailure>(),
+                new[] { $"game assemblies did not load: {ex.GetType().Name}: {ex.Message}" });
+        }
 
         return new ShimCheckResult(
             context.ResolutionLog,
@@ -108,10 +122,11 @@ public static class ShimBindingChecker
     /// <paramref name="shim"/> (default: the shim assembly) with exact signature matching.
     /// Images that are not valid CLI assemblies are reported in <see cref="ShimBindingReport.Errors"/>.
     /// </summary>
-    public static ShimBindingReport CheckMetadata(IEnumerable<(string Name, byte[] Data)> images, Assembly? shim = null)
+    public static ShimBindingReport CheckMetadata(IEnumerable<(string Name, byte[] Data)> images, Assembly? shim = null, Assembly? uiShim = null)
     {
         ArgumentNullException.ThrowIfNull(images);
         shim ??= GameAssemblyLoadContext.ShimAssembly;
+        uiShim ??= GameAssemblyLoadContext.UiShimAssembly;
 
         var acc = new MetadataAccumulator();
         var errors = new List<string>();
@@ -119,7 +134,7 @@ public static class ShimBindingChecker
         {
             try
             {
-                ScanAssembly(name, data, shim, acc);
+                ScanAssembly(name, data, shim, uiShim, acc);
             }
             catch (Exception ex) when (ex is BadImageFormatException or InvalidDataException or IOException)
             {
@@ -262,7 +277,7 @@ public static class ShimBindingChecker
         }
     }
 
-    private static void ScanAssembly(string entryName, byte[] data, Assembly shim, MetadataAccumulator acc)
+    private static void ScanAssembly(string entryName, byte[] data, Assembly shim, Assembly uiShim, MetadataAccumulator acc)
     {
         using var stream = new MemoryStream(data, writable: false);
         using var pe = new PEReader(stream);
@@ -288,7 +303,7 @@ public static class ShimBindingChecker
             }
 
             string full = MdNames.FullTypeName(md, handle);
-            Type? target = ResolveShimType(shim, full);
+            Type? target = ResolveShimType(root == GameAssemblyLoadContext.UiAssemblyName ? uiShim : shim, full);
             acc.UnityTypeRefs++;
             if (target is null)
             {
