@@ -65,32 +65,27 @@ public static class SceneMath
     }
 
     /// <summary>
-    /// GL projection from the camera lens fields. fieldOfView is vertical (Unity convention).
-    /// Perspective: w_clip = -z_eye = Unity view z, so the NDC x/y agree with Camera.WorldToViewportPoint.
+    /// GL projection derived from <see cref="Camera.projectionMatrix"/>.
+    /// The shim's default projection is left-handed D3D-style (depth in [0, 1], perspective m[3,2] > 0 or
+    /// ortho m[2,2] > 0) and is converted to right-handed GL clip depth [-1, 1].
+    /// Custom GL-convention matrices (e.g. from <see cref="Matrix4x4.Perspective"/> or <see cref="Matrix4x4.Ortho"/>)
+    /// already map right-handed -Z to [-1, 1] and are used directly.
     /// </summary>
     public static float[] GlProjection(Camera camera)
     {
-        float n = camera.nearClipPlane, f = camera.farClipPlane;
-        float aspect = camera.aspect;
-        float[] p = new float[16];
-        if (camera.orthographic)
-        {
-            float s = camera.orthographicSize;
-            p[0] = 1f / (s * aspect);
-            p[5] = 1f / s;
-            p[10] = -2f / (f - n);
-            p[11] = -(f + n) / (f - n);
-            p[15] = 1f;
-        }
-        else
-        {
-            float t = (float)Math.Tan(camera.fieldOfView * Math.PI / 360.0);
-            p[0] = 1f / (t * aspect);
-            p[5] = 1f / t;
-            p[10] = (f + n) / (n - f);
-            p[11] = 2f * f * n / (n - f);
-            p[14] = -1f;
-        }
+        float[] p = FromShim(camera.projectionMatrix);
+        bool isLhD3d = p[14] > 0f || (p[14] == 0f && p[10] > 0f);
+        if (!isLhD3d) return p;
+
+        // Convert LH D3D [0, 1] -> RH GL [-1, 1]: D * P * S
+        // 1) Left-multiply by D (maps z_d3d in [0, w] to z_gl = 2*z_d3d - w in [-w, w]):
+        for (int col = 0; col < 4; col++)
+            p[8 + col] = 2f * p[8 + col] - p[12 + col];
+        // 2) Right-multiply by S = diag(1, 1, -1, 1) to match GlView's Z mirror:
+        p[2] = -p[2];
+        p[6] = -p[6];
+        p[10] = -p[10];
+        p[14] = -p[14];
         return p;
     }
 
@@ -134,6 +129,15 @@ public static class SceneMath
             c10 * inv, c11 * inv, c12 * inv,
             c20 * inv, c21 * inv, c22 * inv,
         };
+    }
+
+    /// <summary>Determinant of the upper-left 3x3 of a row-major 4x4 model matrix (negative for mirrored transforms).</summary>
+    public static float Upper3x3Determinant(float[] model)
+    {
+        float a = model[0], b = model[1], c = model[2];
+        float d = model[4], e = model[5], f = model[6];
+        float g = model[8], h = model[9], i = model[10];
+        return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
     }
 
     /// <summary>Row-major 3x3 to column-major (for mat3 uniforms).</summary>

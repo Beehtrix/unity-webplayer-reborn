@@ -31,6 +31,9 @@ public sealed class GlSceneRenderer : IRenderBackend, IDisposable
     /// <summary>Context used by RenderCamera when the game calls Camera.Render(). Set by GlFrameRenderer each frame.</summary>
     public GlContext? Context { get; set; }
 
+    /// <summary>Number of meshes currently retained in the GPU mesh cache.</summary>
+    internal int CachedMeshCount => _meshes?.Count ?? 0;
+
     public GlSceneRenderer()
     {
     }
@@ -42,12 +45,12 @@ public sealed class GlSceneRenderer : IRenderBackend, IDisposable
 
     // ---- IRenderBackend ----
 
-    /// <summary>Called by Camera.Render(). Draws the camera into the currently bound framebuffer.</summary>
+    /// <summary>Called by Camera.Render() / Camera.RenderWithShader(). Draws the camera into the currently bound framebuffer.</summary>
     public void RenderCamera(Camera camera, Shader replacementShader, string replacementTag)
     {
         GlContext? ctx = Context;
         if (ctx == null || camera == null) return;
-        DrawCamera(ctx, camera);
+        DrawCamera(ctx, camera, replacementShader, replacementTag);
     }
 
     public void Blit(Texture source, RenderTexture destination, Material material, int pass)
@@ -79,20 +82,37 @@ public sealed class GlSceneRenderer : IRenderBackend, IDisposable
 
     public bool SetPass(Material material, int pass)
     {
-        return material != null;
+        GlContext? ctx = Context;
+        if (material == null || ctx == null || pass < 0 || pass >= material.passCount) return false;
+
+        GL gl = ctx.Gl;
+        EnsureResources(gl);
+
+        SceneShaderInfo info = SceneShaderMap.Classify(
+            material.shader == null ? null : material.shader.shaderName,
+            material.renderQueue);
+        GlProgram program = _programs![(int)info.Kind]!;
+        program.Use();
+        ApplyBlend(gl, info.Blend);
+        BindMaterialUniforms(ctx, program, material, info);
+        return true;
     }
 
     // ---- scene drawing ----
 
-    /// <summary>Renders one camera into its pixelRect with clear flags, then opaque and transparent meshes.</summary>
-    public void DrawCamera(GlContext ctx, Camera camera)
+    /// <summary>
+    /// Renders one camera into its pixelRect with clear flags, then opaque and transparent meshes.
+    /// Returns true if the camera drew to the window framebuffer, false if skipped (e.g. targetTexture or empty rect).
+    /// </summary>
+    public bool DrawCamera(GlContext ctx, Camera camera, Shader? replacementShader = null, string? replacementTag = null)
     {
-        if (camera == null) return;
+        if (camera == null) return false;
         // Render-texture targets are not supported in M3; those cameras are skipped so they cannot paint the window.
-        if (camera.targetTexture != null) return;
+        if (camera.targetTexture != null) return false;
 
         GL gl = ctx.Gl;
         EnsureResources(gl);
+        _meshes!.Prune();
 
         Rect pr = camera.pixelRect;
         double sx = Screen.width > 0 ? ctx.FramebufferWidth / (double)Screen.width : 1.0;
@@ -101,7 +121,7 @@ public sealed class GlSceneRenderer : IRenderBackend, IDisposable
         int y = (int)Math.Round(pr.y * sy);
         int w = (int)Math.Round(pr.width * sx);
         int h = (int)Math.Round(pr.height * sy);
-        if (w <= 0 || h <= 0) return;
+        if (w <= 0 || h <= 0) return false;
 
         gl.Enable(EnableCap.ScissorTest);
         gl.Scissor(x, y, (uint)w, (uint)h);
@@ -112,33 +132,38 @@ public sealed class GlSceneRenderer : IRenderBackend, IDisposable
         gl.Disable(EnableCap.ScissorTest);
 
         float[] viewProj = SceneMath.ViewProjection(camera);
-        Vector3 camPos = camera.transform.position;
+        float[] shimView = SceneMath.FromShim(camera.worldToCameraMatrix);
         List<DrawItem> opaque = new List<DrawItem>();
         List<DrawItem> transparent = new List<DrawItem>();
-        CollectLights(out float[] lightPos, out float[] lightColor, out int lightCount);
-        CollectDraws(ctx, camera, camPos, opaque, transparent);
+        CollectLights(out float[] lightPos, out float[] lightColor, out float[] lightSpotDir, out int lightCount);
+        CollectDraws(ctx, camera, shimView, replacementShader, replacementTag, opaque, transparent);
 
         float[] ambient = { DefaultAmbient.x, DefaultAmbient.y, DefaultAmbient.z };
-        List<DrawItem> sortedOpaque = SceneSorting.SortOpaque(opaque, d => d.Distance);
-        List<DrawItem> sortedTransparent = SceneSorting.SortTransparent(transparent, d => d.Distance);
+        List<DrawItem> sortedOpaque = SceneSorting.SortOpaque(opaque, d => d.CameraDepth);
+        List<DrawItem> sortedTransparent = SceneSorting.SortTransparent(transparent, d => d.CameraDepth);
 
         gl.Enable(EnableCap.DepthTest);
         gl.DepthFunc(DepthFunction.Lequal);
+        gl.Enable(EnableCap.CullFace);
+        gl.CullFace(TriangleFace.Back);
         gl.Disable(EnableCap.Blend);
         gl.DepthMask(true);
         foreach (DrawItem item in sortedOpaque)
-            Draw(ctx, item, viewProj, ambient, lightPos, lightColor, lightCount, camPos);
+            Draw(ctx, item, viewProj, ambient, lightPos, lightColor, lightSpotDir, lightCount);
 
         foreach (DrawItem item in sortedTransparent)
         {
             ApplyBlend(gl, item.Info.Blend);
-            Draw(ctx, item, viewProj, ambient, lightPos, lightColor, lightCount, camPos);
+            Draw(ctx, item, viewProj, ambient, lightPos, lightColor, lightSpotDir, lightCount);
         }
 
         gl.Disable(EnableCap.Blend);
+        gl.Disable(EnableCap.CullFace);
+        gl.FrontFace(FrontFaceDirection.Ccw);
         gl.DepthMask(true);
         gl.BindVertexArray(0);
         gl.UseProgram(0);
+        return true;
     }
 
     /// <summary>Releases GL objects. Call on the window thread while the context is current.</summary>
@@ -171,6 +196,7 @@ public sealed class GlSceneRenderer : IRenderBackend, IDisposable
         switch (camera.clearFlags)
         {
             case CameraClearFlags.Skybox:
+                // M3 has no skybox cubemap/mesh pass yet; clear to backgroundColor as a fallback.
             case CameraClearFlags.SolidColor:
                 Color bg = camera.backgroundColor;
                 gl.ClearColor(bg.r, bg.g, bg.b, bg.a);
@@ -214,7 +240,8 @@ public sealed class GlSceneRenderer : IRenderBackend, IDisposable
         return ((camera.cullingMask >> layer) & 1) != 0;
     }
 
-    private void CollectDraws(GlContext ctx, Camera camera, Vector3 camPos,
+    private void CollectDraws(GlContext ctx, Camera camera, float[] shimView,
+                              Shader? replacementShader, string? replacementTag,
                               List<DrawItem> opaque, List<DrawItem> transparent)
     {
         foreach (MeshRenderer renderer in ObjectRegistry.OfType<MeshRenderer>())
@@ -222,8 +249,9 @@ public sealed class GlSceneRenderer : IRenderBackend, IDisposable
             if (!renderer.enabled || !renderer.gameObject.activeInHierarchy) continue;
             if (!LayerIncluded(camera, renderer.gameObject)) continue;
             MeshFilter filter = renderer.gameObject.GetComponent<MeshFilter>();
-            if (filter == null || filter.sharedMesh == null) continue;
-            AddRenderer(ctx, renderer, filter.sharedMesh, camPos, opaque, transparent);
+            Mesh? mesh = filter == null ? null : filter.EffectiveMesh;
+            if (mesh == null) continue;
+            AddRenderer(ctx, renderer, mesh, shimView, replacementShader, replacementTag, opaque, transparent);
         }
 
         foreach (SkinnedMeshRenderer renderer in ObjectRegistry.OfType<SkinnedMeshRenderer>())
@@ -232,39 +260,70 @@ public sealed class GlSceneRenderer : IRenderBackend, IDisposable
             if (!LayerIncluded(camera, renderer.gameObject)) continue;
             if (renderer.sharedMesh == null) continue;
             // Rest-pose draw: no skinning in M3.
-            AddRenderer(ctx, renderer, renderer.sharedMesh, camPos, opaque, transparent);
+            AddRenderer(ctx, renderer, renderer.sharedMesh, shimView, replacementShader, replacementTag, opaque, transparent);
         }
     }
 
-    private void AddRenderer(GlContext ctx, Renderer renderer, Mesh mesh, Vector3 camPos,
+    private void AddRenderer(GlContext ctx, Renderer renderer, Mesh mesh, float[] shimView,
+                             Shader? replacementShader, string? replacementTag,
                              List<DrawItem> opaque, List<DrawItem> transparent)
     {
         GpuMesh gpu = _meshes!.Get(mesh);
-        Material[] mats = renderer.sharedMaterials ?? new Material[0];
+        Material[] mats = renderer.EffectiveMaterials;
         float[] model = SceneMath.FromShim(renderer.transform.localToWorldMatrix);
         float[] normal = SceneMath.NormalMatrix3(model);
-        Vector3 p = renderer.transform.position;
-        float dx = p.x - camPos.x, dy = p.y - camPos.y, dz = p.z - camPos.z;
-        float dist = dx * dx + dy * dy + dz * dz;
+        bool mirrored = SceneMath.Upper3x3Determinant(model) < 0f;
+
+        // Sort by camera-space depth of the world-space bounds center (or transform pivot if empty).
+        float cx, cy, cz;
+        if (mesh.vertexCount > 0)
+        {
+            Vector3 lc = mesh.bounds.center;
+            SceneMath.TransformPoint(model, lc.x, lc.y, lc.z, out cx, out cy, out cz, out _);
+        }
+        else
+        {
+            Vector3 p = renderer.transform.position;
+            cx = p.x; cy = p.y; cz = p.z;
+        }
+        float cameraDepth = shimView[8] * cx + shimView[9] * cy + shimView[10] * cz + shimView[11];
 
         int subCount = Math.Min(gpu.Submeshes.Length, Math.Max(1, mesh.subMeshCount));
         for (int s = 0; s < subCount; s++)
         {
             if (gpu.Submeshes[s].IndexCount == 0) continue;
             Material? mat = mats.Length == 0 ? null : mats[Math.Min(s, mats.Length - 1)];
-            SceneShaderInfo info = mat == null
-                ? SceneShaderMap.Classify(null, 2000)
-                : SceneShaderMap.Classify(mat.shader == null ? null : mat.shader.shaderName, mat.renderQueue);
-            DrawItem item = new DrawItem(gpu.Submeshes[s], mat, info, model, normal, dist);
+
+            SceneShaderInfo info;
+            if (replacementShader != null)
+            {
+                if (!string.IsNullOrEmpty(replacementTag))
+                {
+                    if (mat == null || string.IsNullOrEmpty(mat.GetTag(replacementTag, false)))
+                        continue;
+                }
+                int queue = mat != null ? mat.renderQueue : 2000;
+                info = SceneShaderMap.Classify(replacementShader.shaderName, queue);
+            }
+            else
+            {
+                info = mat == null
+                    ? SceneShaderMap.Classify(null, 2000)
+                    : SceneShaderMap.Classify(mat.shader == null ? null : mat.shader.shaderName, mat.renderQueue);
+            }
+
+            DrawItem item = new DrawItem(gpu.Submeshes[s], mat, info, model, normal, cameraDepth, mirrored);
             if (info.IsTransparent) transparent.Add(item);
             else opaque.Add(item);
         }
     }
 
-    private static void CollectLights(out float[] lightPos, out float[] lightColor, out int count)
+    internal static void CollectLights(out float[] lightPos, out float[] lightColor, out float[] lightSpotDir, out int count)
     {
         lightPos = new float[MaxLights * 4];
         lightColor = new float[MaxLights * 4];
+        lightSpotDir = new float[MaxLights * 4];
+        for (int i = 0; i < MaxLights; i++) lightSpotDir[i * 4 + 3] = -2f;
         count = 0;
         foreach (Light light in ObjectRegistry.OfType<Light>())
         {
@@ -290,6 +349,18 @@ public sealed class GlSceneRenderer : IRenderBackend, IDisposable
                 lightPos[o + 1] = pos.y;
                 lightPos[o + 2] = pos.z;
                 lightPos[o + 3] = 1f;
+                if (light.type == LightType.Spot)
+                {
+                    Vector3 fwd = light.transform.forward;
+                    float len = (float)Math.Sqrt(fwd.x * fwd.x + fwd.y * fwd.y + fwd.z * fwd.z);
+                    if (len > 1e-6f) { fwd.x /= len; fwd.y /= len; fwd.z /= len; }
+                    else { fwd = new Vector3(0f, 0f, 1f); }
+                    float halfDeg = Math.Clamp(light.spotAngle, 1f, 179f) * 0.5f;
+                    lightSpotDir[o] = fwd.x;
+                    lightSpotDir[o + 1] = fwd.y;
+                    lightSpotDir[o + 2] = fwd.z;
+                    lightSpotDir[o + 3] = (float)Math.Cos(halfDeg * Math.PI / 180.0);
+                }
             }
             lightColor[o] = c.r * intensity;
             lightColor[o + 1] = c.g * intensity;
@@ -299,12 +370,34 @@ public sealed class GlSceneRenderer : IRenderBackend, IDisposable
         }
     }
 
+    private static void BindMaterialUniforms(GlContext ctx, GlProgram program, Material? mat, SceneShaderInfo info)
+    {
+        Color tint = mat != null ? mat.color : new Color(1f, 1f, 1f, 1f);
+        Vector2 scale = mat != null ? mat.mainTextureScale : new Vector2(1f, 1f);
+        Vector2 offset = mat != null ? mat.mainTextureOffset : new Vector2(0f, 0f);
+        program.SetVec4("uMainST", scale.x, scale.y, offset.x, offset.y);
+        program.SetVec4("uColor", tint.r, tint.g, tint.b, tint.a);
+        float cutoff = -1f;
+        if (info.AlphaTest)
+            cutoff = mat != null && mat.HasProperty("_Cutoff") ? mat.GetFloat("_Cutoff") : 0.5f;
+        program.SetFloat("uCutoff", cutoff);
+        program.SetFloat("uEmissive", info.Emissive ? 0.5f : 0f);
+        program.SetInt("uMainTex", 0);
+
+        uint tex = ctx.Textures.Get(mat != null ? mat.mainTexture : null);
+        ctx.Gl.ActiveTexture(TextureUnit.Texture0);
+        ctx.Gl.BindTexture(TextureTarget.Texture2D, tex);
+    }
+
     private void Draw(GlContext ctx, DrawItem item, float[] viewProj, float[] ambient,
-                      float[] lightPos, float[] lightColor, int lightCount, Vector3 camPos)
+                      float[] lightPos, float[] lightColor, float[] lightSpotDir, int lightCount)
     {
         GL gl = ctx.Gl;
         GlProgram program = _programs![(int)item.Info.Kind]!;
         program.Use();
+
+        // Unity uses left-handed CW front faces; mirrored transforms (negative scale determinant) flip winding to CCW.
+        gl.FrontFace(item.Mirrored ? FrontFaceDirection.Ccw : FrontFaceDirection.CW);
 
         program.SetMat4RowMajor("uViewProj", viewProj);
         program.SetMat4RowMajor("uModel", item.Model);
@@ -313,23 +406,9 @@ public sealed class GlSceneRenderer : IRenderBackend, IDisposable
         program.SetInt("uLightCount", lightCount);
         program.SetVec4Array("uLightPos", lightPos);
         program.SetVec4Array("uLightColor", lightColor);
+        program.SetVec4Array("uLightSpotDir", lightSpotDir);
 
-        Material? mat = item.Material;
-        Color tint = mat != null ? mat.color : new Color(1f, 1f, 1f, 1f);
-        Vector2 scale = mat != null ? mat.mainTextureScale : new Vector2(1f, 1f);
-        Vector2 offset = mat != null ? mat.mainTextureOffset : new Vector2(0f, 0f);
-        program.SetVec4("uMainST", scale.x, scale.y, offset.x, offset.y);
-        program.SetVec4("uColor", tint.r, tint.g, tint.b, tint.a);
-        float cutoff = -1f;
-        if (item.Info.AlphaTest)
-            cutoff = mat != null && mat.HasProperty("_Cutoff") ? mat.GetFloat("_Cutoff") : 0.5f;
-        program.SetFloat("uCutoff", cutoff);
-        program.SetFloat("uEmissive", item.Info.Emissive ? 0.5f : 0f);
-        program.SetInt("uMainTex", 0);
-
-        uint tex = ctx.Textures.Get(mat != null ? mat.mainTexture : null);
-        gl.ActiveTexture(TextureUnit.Texture0);
-        gl.BindTexture(TextureTarget.Texture2D, tex);
+        BindMaterialUniforms(ctx, program, item.Material, item.Info);
 
         gl.BindVertexArray(item.Submesh.Vao);
         unsafe
@@ -341,14 +420,16 @@ public sealed class GlSceneRenderer : IRenderBackend, IDisposable
 
     private readonly struct DrawItem
     {
-        public DrawItem(GpuSubmesh submesh, Material? material, SceneShaderInfo info, float[] model, float[] normal, float distance)
+        public DrawItem(GpuSubmesh submesh, Material? material, SceneShaderInfo info,
+                        float[] model, float[] normal, float cameraDepth, bool mirrored)
         {
             Submesh = submesh;
             Material = material;
             Info = info;
             Model = model;
             Normal = normal;
-            Distance = distance;
+            CameraDepth = cameraDepth;
+            Mirrored = mirrored;
         }
 
         public GpuSubmesh Submesh { get; }
@@ -356,6 +437,7 @@ public sealed class GlSceneRenderer : IRenderBackend, IDisposable
         public SceneShaderInfo Info { get; }
         public float[] Model { get; }
         public float[] Normal { get; }
-        public float Distance { get; }
+        public float CameraDepth { get; }
+        public bool Mirrored { get; }
     }
 }

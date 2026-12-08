@@ -51,7 +51,19 @@ public sealed class GlMeshCache : IDisposable
     public const int FloatsPerVertex = 12;
 
     private readonly GL _gl;
-    private readonly Dictionary<Mesh, GpuMesh> _meshes = new Dictionary<Mesh, GpuMesh>(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<int, CacheEntry> _meshes = new Dictionary<int, CacheEntry>();
+
+    private sealed class CacheEntry
+    {
+        public CacheEntry(Mesh mesh, GpuMesh gpu)
+        {
+            MeshRef = new WeakReference<Mesh>(mesh);
+            Gpu = gpu;
+        }
+
+        public WeakReference<Mesh> MeshRef { get; }
+        public GpuMesh Gpu { get; }
+    }
 
     public GlMeshCache(GL gl)
     {
@@ -63,30 +75,61 @@ public sealed class GlMeshCache : IDisposable
     /// <summary>Returns uploaded buffers for the mesh, re-uploading when its data changed.</summary>
     public GpuMesh Get(Mesh mesh)
     {
+        if (mesh == null) throw new ArgumentNullException(nameof(mesh));
+        int id = mesh.GetInstanceID();
         object?[] fp = Fingerprint(mesh);
-        if (_meshes.TryGetValue(mesh, out GpuMesh? existing))
+        CacheEntry? existing = null;
+        if (_meshes.TryGetValue(id, out CacheEntry? entry))
         {
-            if (Matches(existing.Fingerprint, fp)) return existing;
-            Release(existing);
+            if (entry.MeshRef.TryGetTarget(out Mesh? target) && ReferenceEquals(target, mesh) && Matches(entry.Gpu.Fingerprint, fp))
+                return entry.Gpu;
+            existing = entry;
         }
+
+        // Upload replacement before releasing the old entry so a failed upload never leaves deleted handles cached.
         GpuMesh gpu = Upload(mesh, fp);
-        _meshes[mesh] = gpu;
+        _meshes[id] = new CacheEntry(mesh, gpu);
+        if (existing != null) Release(existing.Gpu);
         return gpu;
     }
 
     /// <summary>Forces the next Get to re-upload the mesh.</summary>
     public void Invalidate(Mesh mesh)
     {
-        if (_meshes.TryGetValue(mesh, out GpuMesh? gpu))
+        if ((object)mesh == null) return;
+        int id = mesh.GetInstanceID();
+        if (_meshes.TryGetValue(id, out CacheEntry? entry))
         {
-            Release(gpu);
-            _meshes.Remove(mesh);
+            Release(entry.Gpu);
+            _meshes.Remove(id);
         }
+    }
+
+    /// <summary>Evicts destroyed or garbage-collected meshes and releases their GPU buffers. Must be called on the GL thread.</summary>
+    public int Prune()
+    {
+        if (_meshes.Count == 0) return 0;
+        List<int>? dead = null;
+        foreach (KeyValuePair<int, CacheEntry> kv in _meshes)
+        {
+            if (!kv.Value.MeshRef.TryGetTarget(out Mesh? m) || m.IsDestroyed)
+            {
+                dead ??= new List<int>();
+                dead.Add(kv.Key);
+            }
+        }
+        if (dead == null) return 0;
+        foreach (int id in dead)
+        {
+            Release(_meshes[id].Gpu);
+            _meshes.Remove(id);
+        }
+        return dead.Count;
     }
 
     public void Dispose()
     {
-        foreach (GpuMesh gpu in _meshes.Values) Release(gpu);
+        foreach (CacheEntry entry in _meshes.Values) Release(entry.Gpu);
         _meshes.Clear();
     }
 
@@ -155,44 +198,70 @@ public sealed class GlMeshCache : IDisposable
             }
         }
 
-        uint vbo = _gl.GenBuffer();
-        _gl.BindBuffer(BufferTargetARB.ArrayBuffer, vbo);
-        _gl.BufferData<float>(BufferTargetARB.ArrayBuffer, data, BufferUsageARB.StaticDraw);
-        _gl.BindBuffer(BufferTargetARB.ArrayBuffer, 0);
-
+        uint vbo = 0;
         int subCount = mesh.subMeshCount;
         GpuSubmesh[] subs = new GpuSubmesh[subCount];
-        for (int s = 0; s < subCount; s++)
+        int createdSubs = 0;
+        uint currentVao = 0;
+        uint currentEbo = 0;
+        try
         {
-            int[] tris = mesh.GetTriangles(s);
-            uint[] indices = new uint[tris.Length];
-            int count = 0;
-            for (int t = 0; t + 2 < tris.Length; t += 3)
-            {
-                int a = tris[t], b = tris[t + 1], c = tris[t + 2];
-                if ((uint)a >= (uint)n || (uint)b >= (uint)n || (uint)c >= (uint)n) continue;
-                indices[count++] = (uint)a;
-                indices[count++] = (uint)b;
-                indices[count++] = (uint)c;
-            }
-            Array.Resize(ref indices, count);
-
-            uint ebo = _gl.GenBuffer();
-            _gl.BindBuffer(BufferTargetARB.ElementArrayBuffer, ebo);
-            _gl.BufferData<uint>(BufferTargetARB.ElementArrayBuffer, indices, BufferUsageARB.StaticDraw);
-
-            uint vao = _gl.GenVertexArray();
-            _gl.BindVertexArray(vao);
+            vbo = _gl.GenBuffer();
             _gl.BindBuffer(BufferTargetARB.ArrayBuffer, vbo);
-            SetAttributes();
-            _gl.BindBuffer(BufferTargetARB.ElementArrayBuffer, ebo);
+            _gl.BufferData<float>(BufferTargetARB.ArrayBuffer, data, BufferUsageARB.StaticDraw);
+            _gl.BindBuffer(BufferTargetARB.ArrayBuffer, 0);
+
+            for (int s = 0; s < subCount; s++)
+            {
+                int[] tris = mesh.GetTriangles(s);
+                uint[] indices = new uint[tris.Length];
+                int count = 0;
+                for (int t = 0; t + 2 < tris.Length; t += 3)
+                {
+                    int a = tris[t], b = tris[t + 1], c = tris[t + 2];
+                    if ((uint)a >= (uint)n || (uint)b >= (uint)n || (uint)c >= (uint)n) continue;
+                    indices[count++] = (uint)a;
+                    indices[count++] = (uint)b;
+                    indices[count++] = (uint)c;
+                }
+                Array.Resize(ref indices, count);
+
+                // Core profile requires a VAO to be bound before binding/uploading an ElementArrayBuffer.
+                currentVao = _gl.GenVertexArray();
+                _gl.BindVertexArray(currentVao);
+                _gl.BindBuffer(BufferTargetARB.ArrayBuffer, vbo);
+                SetAttributes();
+
+                currentEbo = _gl.GenBuffer();
+                _gl.BindBuffer(BufferTargetARB.ElementArrayBuffer, currentEbo);
+                _gl.BufferData<uint>(BufferTargetARB.ElementArrayBuffer, indices, BufferUsageARB.StaticDraw);
+
+                _gl.BindVertexArray(0);
+                _gl.BindBuffer(BufferTargetARB.ArrayBuffer, 0);
+                _gl.BindBuffer(BufferTargetARB.ElementArrayBuffer, 0);
+
+                subs[s] = new GpuSubmesh(currentVao, currentEbo, count);
+                currentVao = 0;
+                currentEbo = 0;
+                createdSubs = s + 1;
+            }
+            return new GpuMesh(vbo, subs, fp);
+        }
+        catch
+        {
             _gl.BindVertexArray(0);
             _gl.BindBuffer(BufferTargetARB.ArrayBuffer, 0);
             _gl.BindBuffer(BufferTargetARB.ElementArrayBuffer, 0);
-
-            subs[s] = new GpuSubmesh(vao, ebo, count);
+            if (currentVao != 0) _gl.DeleteVertexArray(currentVao);
+            if (currentEbo != 0) _gl.DeleteBuffer(currentEbo);
+            for (int i = 0; i < createdSubs; i++)
+            {
+                _gl.DeleteVertexArray(subs[i].Vao);
+                _gl.DeleteBuffer(subs[i].Ebo);
+            }
+            if (vbo != 0) _gl.DeleteBuffer(vbo);
+            throw;
         }
-        return new GpuMesh(vbo, subs, fp);
     }
 
     private unsafe void SetAttributes()

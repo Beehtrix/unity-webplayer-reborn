@@ -16,10 +16,12 @@ public sealed class GlProgram : IDisposable
     public GlProgram(GL gl, string vertexSource, string fragmentSource)
     {
         _gl = gl;
-        uint vs = Compile(ShaderType.VertexShader, vertexSource);
-        uint fs = Compile(ShaderType.FragmentShader, fragmentSource);
+        uint vs = 0;
+        uint fs = 0;
         try
         {
+            vs = Compile(ShaderType.VertexShader, vertexSource);
+            fs = Compile(ShaderType.FragmentShader, fragmentSource);
             _id = _gl.CreateProgram();
             _gl.AttachShader(_id, vs);
             _gl.AttachShader(_id, fs);
@@ -29,13 +31,14 @@ public sealed class GlProgram : IDisposable
             {
                 string log = _gl.GetProgramInfoLog(_id);
                 _gl.DeleteProgram(_id);
+                _id = 0;
                 throw new InvalidOperationException("GL program link failed: " + log);
             }
         }
         finally
         {
-            _gl.DeleteShader(vs);
-            _gl.DeleteShader(fs);
+            if (vs != 0) _gl.DeleteShader(vs);
+            if (fs != 0) _gl.DeleteShader(fs);
         }
     }
 
@@ -121,7 +124,12 @@ public sealed class GlProgram : IDisposable
 /// <summary>GLSL 330 core sources for the Tier-1 built-in shader family.</summary>
 public static class GlShaderSources
 {
-    /// <summary>Lights are passed in world space. uLightPos.w: 0 = directional (xyz = unit direction toward the light), 1 = point (xyz = position). uLightColor.rgb = color * intensity, .a = range.</summary>
+    /// <summary>
+    /// Lights are passed in world space.
+    /// uLightPos.w: 0 = directional (xyz = unit direction toward the light), 1 = point/spot (xyz = position).
+    /// uLightColor.rgb = color * intensity, .a = range.
+    /// uLightSpotDir.xyz = unit spot forward direction, .w = cos(halfSpotAngle) for spotlights or &lt;= -1.5 for non-spotlights.
+    /// </summary>
     public const string Vertex = @"#version 330 core
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
@@ -135,6 +143,7 @@ uniform vec3 uAmbient;
 uniform int uLightCount;
 uniform vec4 uLightPos[4];
 uniform vec4 uLightColor[4];
+uniform vec4 uLightSpotDir[4];
 out vec2 vUv;
 out vec4 vColor;
 out vec3 vLight;
@@ -156,6 +165,15 @@ void main() {
             L = d / max(dist, 1e-5);
             float q = dist / max(uLightColor[i].a, 1e-3);
             atten = clamp(1.0 - q * q, 0.0, 1.0);
+            if (uLightSpotDir[i].w > -1.5) {
+                float spotDot = dot(-L, uLightSpotDir[i].xyz);
+                float cosOuter = uLightSpotDir[i].w;
+                if (spotDot < cosOuter) {
+                    atten = 0.0;
+                } else {
+                    atten *= clamp((spotDot - cosOuter) / max(1.0 - cosOuter, 1e-4), 0.0, 1.0);
+                }
+            }
         }
         light += uLightColor[i].rgb * (max(dot(n, L), 0.0) * atten);
     }
@@ -174,9 +192,9 @@ uniform float uEmissive;
 out vec4 fragColor;
 void main() {
     vec4 tex = texture(uMainTex, vUv);
-    vec4 c = tex * uColor;
+    vec4 c = tex * uColor * vColor;
     if (uCutoff >= 0.0 && c.a < uCutoff) discard;
-    vec3 rgb = c.rgb * vLight + tex.rgb * uEmissive * uColor.rgb;
+    vec3 rgb = c.rgb * vLight + c.rgb * uEmissive;
     fragColor = vec4(rgb, c.a);
 }
 ";
@@ -191,7 +209,7 @@ uniform float uCutoff;
 uniform float uEmissive;
 out vec4 fragColor;
 void main() {
-    vec4 c = texture(uMainTex, vUv) * uColor;
+    vec4 c = texture(uMainTex, vUv) * uColor * vColor;
     if (uCutoff >= 0.0 && c.a < uCutoff) discard;
     fragColor = c;
 }
@@ -207,7 +225,9 @@ uniform float uCutoff;
 uniform float uEmissive;
 out vec4 fragColor;
 void main() {
-    fragColor = texture(uMainTex, vUv) * uColor * vColor;
+    vec4 c = texture(uMainTex, vUv) * uColor * vColor;
+    if (uCutoff >= 0.0 && c.a < uCutoff) discard;
+    fragColor = c;
 }
 ";
 }

@@ -5,13 +5,70 @@ using Xunit;
 
 namespace Uwp.Backend.SilkGL.Tests
 {
-    /// <summary>CPU-only checks: no GL context needed.</summary>
-    public class SceneMathTests
+    [CollectionDefinition("UnityEngineScene", DisableParallelization = true)]
+    public class UnityEngineSceneCollection
     {
-        private static Camera MakeCamera(Vector3 position, Vector3 eulerDeg, bool ortho = false)
+    }
+
+    /// <summary>Tracks UnityEngine objects created during a test and destroys them on Dispose so ObjectRegistry stays clean.</summary>
+    internal sealed class SceneTestScope : IDisposable
+    {
+        private readonly List<UnityEngine.Object> _objects = new List<UnityEngine.Object>();
+        private readonly List<Camera> _cameras = new List<Camera>();
+
+        public T Track<T>(T obj) where T : UnityEngine.Object
         {
-            GameObject go = new GameObject("test-camera");
+            if (obj != null)
+            {
+                _objects.Add(obj);
+                if (obj is Camera cam) _cameras.Add(cam);
+            }
+            return obj;
+        }
+
+        public GameObject CreateGameObject(string name)
+        {
+            return Track(new GameObject(name));
+        }
+
+        public Camera CreateCamera(string name)
+        {
+            GameObject go = CreateGameObject(name);
             Camera cam = go.AddComponent<Camera>();
+            _cameras.Add(cam);
+            return cam;
+        }
+
+        public void Dispose()
+        {
+            foreach (Camera cam in _cameras)
+            {
+                if (cam != null) cam.enabled = false;
+            }
+            for (int i = _objects.Count - 1; i >= 0; i--)
+            {
+                UnityEngine.Object obj = _objects[i];
+                if (obj != null) UnityEngine.Object.DestroyImmediate(obj);
+            }
+            _cameras.Clear();
+            _objects.Clear();
+        }
+    }
+
+    /// <summary>CPU-only checks: no GL context needed.</summary>
+    [Collection("UnityEngineScene")]
+    public class SceneMathTests : IDisposable
+    {
+        private readonly SceneTestScope _scope = new SceneTestScope();
+
+        public void Dispose()
+        {
+            _scope.Dispose();
+        }
+
+        private Camera MakeCamera(Vector3 position, Vector3 eulerDeg, bool ortho = false)
+        {
+            Camera cam = _scope.CreateCamera("test-camera");
             cam.transform.position = position;
             cam.transform.rotation = Quaternion.Euler(eulerDeg.x, eulerDeg.y, eulerDeg.z);
             cam.aspect = 4f / 3f;
@@ -127,12 +184,47 @@ namespace Uwp.Backend.SilkGL.Tests
         }
 
         [Fact]
+        public void GlProjection_UsesCustomProjectionMatrix_GlConvention()
+        {
+            Camera cam = MakeCamera(Vector3.zero, Vector3.zero);
+            Matrix4x4 customPersp = Matrix4x4.Perspective(90f, 2f, 0.5f, 50f);
+            cam.projectionMatrix = customPersp;
+            float[] glP = SceneMath.GlProjection(cam);
+            float[] expected = SceneMath.FromShim(customPersp);
+            for (int i = 0; i < 16; i++)
+                Assert.Equal(expected[i], glP[i], 5);
+
+            Matrix4x4 customOrtho = Matrix4x4.Ortho(-10f, 10f, -5f, 5f, 0.1f, 100f);
+            cam.projectionMatrix = customOrtho;
+            float[] glO = SceneMath.GlProjection(cam);
+            float[] expectedOrtho = SceneMath.FromShim(customOrtho);
+            for (int i = 0; i < 16; i++)
+                Assert.Equal(expectedOrtho[i], glO[i], 5);
+        }
+
+        [Fact]
+        public void GlProjection_UsesCustomProjectionMatrix_ModifiedShimProjection()
+        {
+            Camera cam = MakeCamera(Vector3.zero, Vector3.zero);
+            Matrix4x4 p = cam.projectionMatrix;
+            p[0, 0] *= 2.5f;
+            p[0, 2] = 0.25f;
+            cam.projectionMatrix = p;
+
+            float[] glP = SceneMath.GlProjection(cam);
+            Assert.Equal(p[0, 0], glP[0], 5);
+            // Column 2 is negated by S = diag(1, 1, -1, 1) to match GlView's Z mirror.
+            Assert.Equal(-0.25f, glP[2], 5);
+            Assert.Equal(-1f, glP[14], 5);
+        }
+
+        [Fact]
         public void Hierarchy_LocalToWorld_IncludesParentTransform()
         {
-            GameObject parent = new GameObject("parent");
+            GameObject parent = _scope.CreateGameObject("parent");
             parent.transform.position = new Vector3(10, 0, 0);
             parent.transform.localScale = new Vector3(2, 2, 2);
-            GameObject child = new GameObject("child");
+            GameObject child = _scope.CreateGameObject("child");
             child.transform.SetParent(parent.transform);
             child.transform.localPosition = new Vector3(1, 0, 0);
 
@@ -155,8 +247,19 @@ namespace Uwp.Backend.SilkGL.Tests
             // Tangent (1,-1,0) and its normal (1,1,0) in object space.
             float tx = model[0] * 1 + model[1] * -1, ty = model[4] * 1 + model[5] * -1, tz = model[8] * 1 + model[9] * -1;
             float nx = n3[0] * 1 + n3[1] * 1, ny = n3[3] * 1 + n3[4] * 1, nz = n3[6] * 1 + n3[7] * 1;
+            float nLen = (float)Math.Sqrt(nx * nx + ny * ny + nz * nz);
+            Assert.True(nLen > 0.1f, $"expected nonzero transformed normal, got length {nLen}");
             float dot = tx * nx + ty * ny + tz * nz;
             Assert.Equal(0f, dot, 4);
+
+            // Analytically: R(30) * S^-1 * (1, 1, 0) = R(30) * (0.25, 1, 0), normalized.
+            float rad = 30f * (float)Math.PI / 180f;
+            float ex = (float)Math.Cos(rad) * 0.25f - (float)Math.Sin(rad) * 1f;
+            float ey = (float)Math.Sin(rad) * 0.25f + (float)Math.Cos(rad) * 1f;
+            float eLen = (float)Math.Sqrt(ex * ex + ey * ey);
+            Assert.Equal(ex / eLen, nx / nLen, 4);
+            Assert.Equal(ey / eLen, ny / nLen, 4);
+            Assert.Equal(0f, nz / nLen, 4);
         }
 
         [Fact]
@@ -191,6 +294,23 @@ namespace Uwp.Backend.SilkGL.Tests
         }
 
         [Fact]
+        public void Sorting_Cameras_SkipsInactiveGameObjectAndInactiveParent()
+        {
+            Camera active = MakeCamera(Vector3.zero, Vector3.zero);
+            Camera inactiveSelf = MakeCamera(Vector3.zero, Vector3.zero);
+            inactiveSelf.gameObject.SetActive(false);
+
+            GameObject parent = _scope.CreateGameObject("inactive-parent");
+            Camera inactiveChild = MakeCamera(Vector3.zero, Vector3.zero);
+            inactiveChild.transform.SetParent(parent.transform);
+            parent.SetActive(false);
+
+            List<Camera> sorted = SceneSorting.SortCameras(new[] { active, inactiveSelf, inactiveChild });
+            Assert.Single(sorted);
+            Assert.Same(active, sorted[0]);
+        }
+
+        [Fact]
         public void Sorting_OpaqueFrontToBack_TransparentBackToFront()
         {
             var items = new[] { ("a", 3f), ("b", 1f), ("c", 2f) };
@@ -218,10 +338,14 @@ namespace Uwp.Backend.SilkGL.Tests
         [InlineData("Unlit/Color", 2000, SceneShaderKind.Unlit, SceneBlendMode.Opaque, false)]
         [InlineData("Unlit/Transparent", 2000, SceneShaderKind.Unlit, SceneBlendMode.Alpha, false)]
         [InlineData("Transparent/Diffuse", 3000, SceneShaderKind.Lit, SceneBlendMode.Alpha, false)]
-        [InlineData("Transparent/Cutout/Diffuse", 2450, SceneShaderKind.Lit, SceneBlendMode.Alpha, true)]
+        [InlineData("Transparent/Cutout/Diffuse", 2450, SceneShaderKind.Lit, SceneBlendMode.Opaque, true)]
+        [InlineData("Unlit/Transparent Cutout", 2450, SceneShaderKind.Unlit, SceneBlendMode.Opaque, true)]
+        [InlineData("Transparent/Additive", 3000, SceneShaderKind.Lit, SceneBlendMode.Additive, false)]
+        [InlineData("Unlit/Additive", 2000, SceneShaderKind.Unlit, SceneBlendMode.Additive, false)]
         [InlineData("Diffuse", 3000, SceneShaderKind.Lit, SceneBlendMode.Alpha, false)]
         [InlineData("Particles/Additive", 3000, SceneShaderKind.Particle, SceneBlendMode.Additive, false)]
         [InlineData("Particles/Alpha Blended", 3000, SceneShaderKind.Particle, SceneBlendMode.Alpha, false)]
+        [InlineData("Particles/Cutout", 3000, SceneShaderKind.Particle, SceneBlendMode.Alpha, true)]
         [InlineData("Legacy Shaders/Particles/Additive", 3000, SceneShaderKind.Particle, SceneBlendMode.Additive, false)]
         [InlineData("Self-Illumin/Diffuse", 2000, SceneShaderKind.Lit, SceneBlendMode.Opaque, false)]
         public void ShaderMap_ResolvesBuiltInNames(string name, int queue, SceneShaderKind kind, SceneBlendMode blend, bool cutout)
@@ -251,7 +375,7 @@ namespace Uwp.Backend.SilkGL.Tests
         [Fact]
         public void MeshFingerprint_ChangesOnlyWhenArraysAreReassigned()
         {
-            Mesh mesh = new Mesh();
+            Mesh mesh = _scope.Track(new Mesh());
             mesh.vertices = new[] { new Vector3(0, 0, 0), new Vector3(1, 0, 0), new Vector3(0, 1, 0) };
             mesh.SetTriangles(new[] { 0, 1, 2 }, 0);
             object[] before = GlMeshCache.Fingerprint(mesh);
@@ -265,13 +389,54 @@ namespace Uwp.Backend.SilkGL.Tests
         [Fact]
         public void SmoothNormals_FlatTriangleFacesUp()
         {
-            Mesh mesh = new Mesh();
+            Mesh mesh = _scope.Track(new Mesh());
             Vector3[] v = { new Vector3(0, 0, 0), new Vector3(1, 0, 0), new Vector3(0, 0, 1) };
             mesh.vertices = v;
             mesh.SetTriangles(new[] { 0, 2, 1 }, 0);
             Vector3[] n = GlMeshCache.ComputeSmoothNormals(mesh, v);
-            Assert.Equal(1f, Math.Abs(n[0].y), 4);
+            Assert.Equal(1f, n[0].y, 4);
             Assert.Equal(0f, n[0].x, 4);
+            Assert.Equal(0f, n[0].z, 4);
+        }
+
+        [Fact]
+        public void SceneRenderer_SetPass_ReturnsFalseWhenInvalidOrNoContext()
+        {
+            using GlSceneRenderer scene = new GlSceneRenderer();
+            Material mat = _scope.Track(new Material(UnityEngine.Shader.Find("Diffuse")));
+            Assert.False(scene.SetPass(null, 0));
+            Assert.False(scene.SetPass(mat, -1));
+            Assert.False(scene.SetPass(mat, 1));
+            // Context is null, so binding cannot succeed.
+            Assert.False(scene.SetPass(mat, 0));
+        }
+
+        [Fact]
+        public void FrameRenderer_InstallsAndRestoresRenderHooks()
+        {
+            TrackingTextureCache cache = new TrackingTextureCache();
+            GlContext ctx = new GlContext(null, cache);
+            using GlSceneRenderer scene = new GlSceneRenderer(ctx);
+            Texture2D tex = _scope.Track(new Texture2D(2, 2));
+
+            using (GlFrameRenderer frame = new GlFrameRenderer(scene))
+            {
+                tex.Apply();
+                Assert.Same(tex, cache.LastInvalidated);
+            }
+
+            cache.LastInvalidated = null;
+            tex.Apply();
+            Assert.Null(cache.LastInvalidated);
+        }
+
+        private sealed class TrackingTextureCache : IGlTextureCache
+        {
+            public UnityEngine.Texture LastInvalidated { get; set; }
+            public uint White => 0;
+            public uint Get(UnityEngine.Texture texture) => 0;
+            public void Invalidate(UnityEngine.Texture texture) => LastInvalidated = texture;
+            public void Dispose() { }
         }
     }
 }

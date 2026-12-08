@@ -62,10 +62,12 @@ public static class SceneShaderMap
             n = n.Substring("legacy shaders/".Length);
 
         bool particle = n.StartsWith("particles", StringComparison.Ordinal) || n.Contains("/particles") || n.Contains("particle");
-        bool transparentName = n.Contains("transparent");
-        bool transparent = renderQueue >= TransparentQueue || transparentName || particle;
-        bool additive = n.Contains("additive");
         bool cutout = n.Contains("cutout");
+        bool additive = n.Contains("additive");
+        // Cutout shaders (e.g. "Transparent/Cutout/Diffuse") are alpha-tested in the opaque pass unless
+        // explicitly placed in the transparent queue or marked as particle/additive.
+        bool transparentName = n.Contains("transparent") && !cutout;
+        bool transparent = renderQueue >= TransparentQueue || transparentName || particle || additive;
         bool selfIllum = n.Contains("self-illumin") || n.Contains("selfillum");
         bool unlit = n.StartsWith("unlit", StringComparison.Ordinal);
 
@@ -75,7 +77,7 @@ public static class SceneShaderMap
         else kind = SceneShaderKind.Lit;
 
         SceneBlendMode blend;
-        if (particle) blend = additive ? SceneBlendMode.Additive : SceneBlendMode.Alpha;
+        if (additive) blend = SceneBlendMode.Additive;
         else if (transparent) blend = SceneBlendMode.Alpha;
         else blend = SceneBlendMode.Opaque;
 

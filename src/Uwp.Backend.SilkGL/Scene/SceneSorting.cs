@@ -10,11 +10,11 @@ namespace Uwp.Backend.SilkGL;
 /// <summary>Ordering rules for cameras and draws. Pure logic, no GL.</summary>
 public static class SceneSorting
 {
-    /// <summary>Enabled cameras by ascending depth. Ties keep their input order (stable).</summary>
+    /// <summary>Enabled cameras on active GameObjects by ascending depth. Ties keep their input order (stable).</summary>
     public static List<Camera> SortCameras(IEnumerable<Camera> cameras)
     {
         return cameras
-            .Where(c => c != null && c.enabled)
+            .Where(c => c != null && c.enabled && c.gameObject != null && c.gameObject.activeInHierarchy)
             .OrderBy(c => c.depth)
             .ToList();
     }
