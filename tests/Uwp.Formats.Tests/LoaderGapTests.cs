@@ -1,0 +1,509 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using Uwp.Formats.Assets;
+using Uwp.Formats.Bundle;
+using Uwp.Formats.Serialized;
+using Uwp.Runtime.Player;
+using UE = UnityEngine;
+
+namespace Uwp.Formats.Tests;
+
+/// <summary>Loader gaps from issue #31: mesh VertexData, DXT/RGB565 textures, quiet built-in classes.</summary>
+public class LoaderGapTests
+{
+    // ---- TextureCodec ----------------------------------------------------------------------------------------
+
+    [Fact]
+    public void LevelByteSize_uses_block_counts_for_dxt()
+    {
+        Assert.Equal(32, TextureCodec.LevelByteSize(TextureCodec.DXT1, 5, 5)); // 2x2 blocks * 8
+        Assert.Equal(64, TextureCodec.LevelByteSize(TextureCodec.DXT5, 5, 5)); // 2x2 blocks * 16
+        Assert.Equal(-1, TextureCodec.LevelByteSize(999, 4, 4));
+    }
+
+    [Fact]
+    public void Dxt1_solid_block_decodes_to_the_endpoint_color()
+    {
+        // c0 = pure red (RGB565 0xF800) > c1 = black, all indices 0 -> every texel is c0.
+        byte[] block = { 0x00, 0xF8, 0x00, 0x00, 0, 0, 0, 0 };
+        byte[]? rgba = TextureCodec.DecodeRgba(TextureCodec.DXT1, 4, 4, block);
+
+        Assert.NotNull(rgba);
+        for (int i = 0; i < 16; i++)
+        {
+            Assert.Equal(new byte[] { 255, 0, 0, 255 }, rgba![(i * 4)..(i * 4 + 4)]);
+        }
+    }
+
+    [Fact]
+    public void Dxt1_index_selects_interpolated_palette_entry()
+    {
+        // c0 = white, c1 = black: index 2 is (2*255 + 0)/3 = 170 for c0 > c1. Texel 0 uses index 2; the rest use 0.
+        byte[] block = { 0xFF, 0xFF, 0x00, 0x00, 0x02, 0, 0, 0 };
+        byte[]? rgba = TextureCodec.DecodeRgba(TextureCodec.DXT1, 4, 4, block);
+
+        Assert.Equal(170, rgba![0]);
+        Assert.Equal(255, rgba[4]);
+    }
+
+    [Fact]
+    public void Dxt5_alpha_block_uses_interpolated_alpha()
+    {
+        // Alpha endpoints 255 and 0 (a0 > a1):
+        // selector 0 -> 255, 1 -> 0, 2 -> (6*255)/7 = 218, 3 -> (5*255)/7 = 182,
+        // 4 -> (4*255)/7 = 145, 5 -> (3*255)/7 = 109, 6 -> (2*255)/7 = 72, 7 -> (1*255)/7 = 36.
+        byte[] alpha = { 255, 0 };
+        ulong bits = 0;
+        for (int i = 0; i < 16; i++)
+        {
+            ulong sel = (ulong)(i < 8 ? i : 2);
+            bits |= sel << (3 * i);
+        }
+
+        byte[] alphaBits = { (byte)bits, (byte)(bits >> 8), (byte)(bits >> 16), (byte)(bits >> 24), (byte)(bits >> 32), (byte)(bits >> 40) };
+        byte[] color = { 0xFF, 0xFF, 0x00, 0x00, 0, 0, 0, 0 };
+        byte[] block = alpha.Concat(alphaBits).Concat(color).ToArray();
+
+        byte[]? rgba = TextureCodec.DecodeRgba(TextureCodec.DXT5, 4, 4, block);
+
+        Assert.NotNull(rgba);
+        byte[] expected = { 255, 0, 218, 182, 145, 109, 72, 36 };
+        for (int i = 0; i < expected.Length; i++)
+        {
+            Assert.Equal(expected[i], rgba![i * 4 + 3]);
+        }
+
+        Assert.Equal(218, rgba![8 * 4 + 3]);
+        Assert.Equal(255, rgba[0]);
+    }
+
+    [Fact]
+    public void Rgb565_expands_to_full_range()
+    {
+        byte[] data = { 0xFF, 0xFF, 0x1F, 0x00 }; // white, then pure blue
+        byte[]? rgba = TextureCodec.DecodeRgba(TextureCodec.RGB565, 2, 1, data);
+
+        Assert.Equal(new byte[] { 255, 255, 255, 255 }, rgba![0..4]);
+        Assert.Equal(new byte[] { 0, 0, 255, 255 }, rgba[4..8]);
+    }
+
+    [Fact]
+    public void Short_data_is_rejected_not_read_past_its_end()
+    {
+        Assert.Null(TextureCodec.DecodeRgba(TextureCodec.DXT1, 8, 8, new byte[10]));
+    }
+
+    [Fact]
+    public void Oversized_texture_dimensions_return_null_without_overflow()
+    {
+        // 32768 * 32768 * 4 exceeds int.MaxValue; LevelByteSize for RGBA32 returns -1 and DXT1 returns 536870912.
+        Assert.Equal(-1, TextureCodec.LevelByteSize(TextureCodec.RGBA32, 32768, 32768));
+        Assert.Null(TextureCodec.DecodeRgba(TextureCodec.RGBA32, 32768, 32768, Array.Empty<byte>()));
+        Assert.Null(TextureCodec.DecodeRgba(TextureCodec.DXT1, 32768, 32768, Array.Empty<byte>()));
+        Assert.Equal(-1, TextureCodec.LevelByteSize(TextureCodec.DXT1, int.MaxValue, 4));
+    }
+
+    // ---- MeshGeometry ----------------------------------------------------------------------------------------
+
+    private static TypeTreeObject Channel(int stream, int offset, int format, int dim) => new()
+    {
+        ["stream"] = (byte)stream,
+        ["offset"] = (byte)offset,
+        ["format"] = (byte)format,
+        ["dimension"] = (byte)dim,
+    };
+
+    private static TypeTreeObject SyntheticMesh()
+    {
+        // Three vertices. Stream 0 interleaves position (3 x float32) and normal (3 x float32): stride 24.
+        // Stream 1 holds uv0 (2 x float32): stride 8. Indices are u16 triangle 0,1,2.
+        var data = new List<byte>();
+        float[][] pos = { new[] { 0f, 0f, 0f }, new[] { 1f, 0f, 0f }, new[] { 0f, 1f, 0f } };
+        foreach (float[] p in pos)
+        {
+            foreach (float f in p) data.AddRange(BitConverter.GetBytes(f));
+            foreach (float f in new[] { 0f, 0f, 1f }) data.AddRange(BitConverter.GetBytes(f));
+        }
+
+        foreach (float[] uv in new[] { new[] { 0f, 0f }, new[] { 1f, 0f }, new[] { 0f, 1f } })
+        {
+            foreach (float f in uv) data.AddRange(BitConverter.GetBytes(f));
+        }
+
+        var channels = new List<object?>
+        {
+            Channel(0, 0, 0, 3),  // vertex
+            Channel(0, 12, 0, 3), // normal
+            Channel(0, 0, 0, 0),  // tangent unused (dimension 0)
+            Channel(0, 0, 0, 0),  // color unused
+            Channel(1, 0, 0, 2),  // uv0
+        };
+
+        return new TypeTreeObject
+        {
+            ["m_Name"] = "synthetic",
+            ["m_VertexData"] = new TypeTreeObject
+            {
+                ["m_VertexCount"] = 3,
+                ["m_Channels"] = channels,
+                ["m_DataSize"] = data.ToArray(),
+            },
+            ["m_IndexBuffer"] = new byte[] { 0, 0, 1, 0, 2, 0 },
+            ["m_IndexFormat"] = 0,
+            ["m_SubMeshes"] = new List<object?>
+            {
+                new TypeTreeObject { ["firstByte"] = 0L, ["indexCount"] = 3, ["topology"] = 0 },
+            },
+        };
+    }
+
+    [Fact]
+    public void MeshGeometry_decodes_interleaved_streams_and_indices()
+    {
+        var warnings = new List<string>();
+        MeshGeometry? geo = MeshGeometry.TryDecode(SyntheticMesh(), warnings);
+
+        Assert.NotNull(geo);
+        Assert.Empty(warnings);
+        Assert.Equal(3, geo!.VertexCount);
+        Assert.Equal(new float[] { 0, 0, 0, 1, 0, 0, 0, 1, 0 }, geo.Positions);
+        Assert.Equal(new float[] { 0, 0, 1, 0, 0, 1, 0, 0, 1 }, geo.Normals);
+        Assert.Equal(new float[] { 0, 0, 1, 0, 0, 1 }, geo.UV0);
+        Assert.Null(geo.Colors);
+        Assert.Single(geo.SubMeshes);
+        Assert.Equal(new[] { 0, 1, 2 }, geo.SubMeshes[0]);
+    }
+
+    [Fact]
+    public void MeshGeometry_without_vertex_channels_falls_back_to_legacy()
+    {
+        var mesh = new TypeTreeObject { ["m_Vertices"] = new List<object?>() };
+        Assert.Null(MeshGeometry.TryDecode(mesh, new List<string>()));
+    }
+
+    [Fact]
+    public void MeshGeometry_reports_submesh_outside_index_buffer()
+    {
+        TypeTreeObject mesh = SyntheticMesh();
+        mesh["m_SubMeshes"] = new List<object?>
+        {
+            new TypeTreeObject { ["firstByte"] = 0L, ["indexCount"] = 99, ["topology"] = 0 },
+        };
+
+        var warnings = new List<string>();
+        MeshGeometry? geo = MeshGeometry.TryDecode(mesh, warnings);
+
+        Assert.NotNull(geo);
+        Assert.Single(warnings);
+        Assert.Empty(geo!.SubMeshes[0]);
+    }
+
+    [Fact]
+    public void MeshGeometry_applies_submesh_baseVertex()
+    {
+        TypeTreeObject mesh = SyntheticMesh();
+        mesh["m_SubMeshes"] = new List<object?>
+        {
+            new TypeTreeObject { ["firstByte"] = 0L, ["indexCount"] = 3, ["topology"] = 0, ["baseVertex"] = 10 },
+        };
+
+        var warnings = new List<string>();
+        MeshGeometry? geo = MeshGeometry.TryDecode(mesh, warnings);
+
+        Assert.NotNull(geo);
+        Assert.Empty(warnings);
+        Assert.Equal(new[] { 10, 11, 12 }, geo!.SubMeshes[0]);
+    }
+
+    [Fact]
+    public void MeshGeometry_rejects_overflowing_submesh_range()
+    {
+        TypeTreeObject mesh = SyntheticMesh();
+        mesh["m_SubMeshes"] = new List<object?>
+        {
+            new TypeTreeObject { ["firstByte"] = long.MaxValue - 2, ["indexCount"] = 3, ["topology"] = 0 },
+        };
+
+        var warnings = new List<string>();
+        MeshGeometry? geo = MeshGeometry.TryDecode(mesh, warnings);
+
+        Assert.NotNull(geo);
+        Assert.Single(warnings);
+        Assert.Empty(geo!.SubMeshes[0]);
+    }
+
+    [Fact]
+    public void MeshGeometry_ignores_negative_stream_and_negative_offset_channels()
+    {
+        TypeTreeObject mesh = SyntheticMesh();
+        var vd = (TypeTreeObject)mesh["m_VertexData"]!;
+        vd["m_Channels"] = new List<object?>
+        {
+            new TypeTreeObject { ["stream"] = -1, ["offset"] = 0, ["format"] = 0, ["dimension"] = 3 },   // negative stream
+            new TypeTreeObject { ["stream"] = 0, ["offset"] = -4, ["format"] = 0, ["dimension"] = 3 },   // negative offset
+            new TypeTreeObject { ["stream"] = 0, ["offset"] = 0, ["format"] = 0, ["dimension"] = 0 },    // tangent unused
+            new TypeTreeObject { ["stream"] = 0, ["offset"] = 0, ["format"] = 0, ["dimension"] = 0 },    // color unused
+            new TypeTreeObject { ["stream"] = 0, ["offset"] = 0, ["format"] = 0, ["dimension"] = 2 },    // valid uv0
+        };
+
+        var warnings = new List<string>();
+        MeshGeometry? geo = MeshGeometry.TryDecode(mesh, warnings);
+
+        Assert.NotNull(geo);
+        Assert.Null(geo!.Positions);
+        Assert.Null(geo.Normals);
+        Assert.NotNull(geo.UV0);
+    }
+
+    [Fact]
+    public void Mesh_subMeshCount_can_be_set_to_zero()
+    {
+        var mesh = new UE.Mesh();
+        mesh.subMeshCount = 0;
+
+        Assert.Equal(0, mesh.subMeshCount);
+        Assert.Empty(mesh.triangles);
+    }
+
+    // ---- BuiltinComponentFactory & SceneLoader stream resolution ---------------------------------------------
+
+    [Fact]
+    public void BuiltinComponentFactory_binds_skinned_line_and_animator_fields()
+    {
+        var mesh = new UE.Mesh { name = "RigMesh" };
+        var mat = new UE.Material(new UE.Shader()) { name = "LineMat" };
+        var controller = new UE.RuntimeAnimatorController();
+        var byPathId = new Dictionary<long, UE.Object> { [10] = mesh, [20] = mat, [30] = controller };
+        var binder = new ValueBinder(pp => byPathId.TryGetValue(pp.PathId, out UE.Object? o) ? o : null, (_, _) => { });
+
+        // SkinnedMeshRenderer (137) binds sharedMesh + Renderer fields.
+        var smrRaw = new TypeTreeObject
+        {
+            ["m_Mesh"] = new TypeTreeObject { ["m_FileID"] = 0, ["m_PathID"] = 10L },
+            ["m_CastShadows"] = false,
+            ["m_ReceiveShadows"] = true,
+            ["m_Materials"] = new List<object?> { new TypeTreeObject { ["m_FileID"] = 0, ["m_PathID"] = 20L } },
+        };
+        var smr = Assert.IsType<UE.SkinnedMeshRenderer>(BuiltinComponentFactory.CreateShell(137, smrRaw, binder));
+        BuiltinComponentFactory.Populate(smr, 137, smrRaw, binder);
+        Assert.Same(mesh, smr.sharedMesh);
+        Assert.False(smr.castShadows);
+        Assert.True(smr.receiveShadows);
+        Assert.Same(mat, Assert.Single(smr.sharedMaterials));
+
+        // LineRenderer (120) binds positions, useWorldSpace, parameters, and Renderer fields.
+        var lineRaw = new TypeTreeObject
+        {
+            ["m_UseWorldSpace"] = false,
+            ["m_CastShadows"] = false,
+            ["m_Materials"] = new List<object?> { new TypeTreeObject { ["m_FileID"] = 0, ["m_PathID"] = 20L } },
+            ["m_Positions"] = new List<object?>
+            {
+                new TypeTreeObject { ["x"] = 1f, ["y"] = 2f, ["z"] = 3f },
+                new TypeTreeObject { ["x"] = 4f, ["y"] = 5f, ["z"] = 6f },
+            },
+            ["m_Parameters"] = new TypeTreeObject
+            {
+                ["startWidth"] = 0.25f,
+                ["endWidth"] = 0.75f,
+                ["m_StartColor"] = new TypeTreeObject { ["r"] = 1f, ["g"] = 0f, ["b"] = 0f, ["a"] = 1f },
+                ["m_EndColor"] = new TypeTreeObject { ["r"] = 0f, ["g"] = 0f, ["b"] = 1f, ["a"] = 0.5f },
+            },
+        };
+        var line = Assert.IsType<UE.LineRenderer>(BuiltinComponentFactory.CreateShell(120, lineRaw, binder));
+        BuiltinComponentFactory.Populate(line, 120, lineRaw, binder);
+        Assert.False(line.useWorldSpace);
+        Assert.False(line.castShadows);
+        Assert.Same(mat, Assert.Single(line.sharedMaterials));
+        Assert.Equal(2, line.positionCount);
+        Assert.Equal(new UE.Vector3(1f, 2f, 3f), line.GetPosition(0));
+        Assert.Equal(0.25f, line.startWidth);
+        Assert.Equal(0.75f, line.endWidth);
+        Assert.Equal(1f, line.startColor.r);
+        Assert.Equal(0.5f, line.endColor.a);
+
+        // Animator (95) binds runtimeAnimatorController and applyRootMotion.
+        var animRaw = new TypeTreeObject
+        {
+            ["m_Controller"] = new TypeTreeObject { ["m_FileID"] = 0, ["m_PathID"] = 30L },
+            ["m_ApplyRootMotion"] = true,
+        };
+        var anim = Assert.IsType<UE.Animator>(BuiltinComponentFactory.CreateShell(95, animRaw, binder));
+        BuiltinComponentFactory.Populate(anim, 95, animRaw, binder);
+        Assert.Same(controller, anim.runtimeAnimatorController);
+        Assert.True(anim.applyRootMotion);
+    }
+
+    [Fact]
+    public void PopulateTexture_skips_oversized_texture_without_throwing()
+    {
+        var reported = new List<string>();
+        var binder = new ValueBinder(_ => null, (key, _) => reported.Add(key));
+        var raw = new TypeTreeObject
+        {
+            ["m_Width"] = 32768,
+            ["m_Height"] = 32768,
+            ["m_TextureFormat"] = TextureCodec.RGBA32,
+            ["image data"] = new byte[16],
+        };
+
+        Assert.Null(BuiltinComponentFactory.CreateShell(ClassId.Texture2D, raw, binder));
+        Assert.Contains("texture:size", reported);
+    }
+
+    [Fact]
+    public void PopulateTexture_retains_raw_dxt_data_and_format()
+    {
+        var binder = new ValueBinder(_ => null, (_, _) => { });
+        byte[] dxt1Block = { 0x00, 0xF8, 0x00, 0x00, 0, 0, 0, 0 };
+        var raw = new TypeTreeObject
+        {
+            ["m_Width"] = 4,
+            ["m_Height"] = 4,
+            ["m_TextureFormat"] = TextureCodec.DXT1,
+            ["image data"] = dxt1Block,
+        };
+
+        var tex = Assert.IsType<UE.Texture2D>(BuiltinComponentFactory.CreateShell(ClassId.Texture2D, raw, binder));
+        BuiltinComponentFactory.Populate(tex, ClassId.Texture2D, raw, binder);
+
+        Assert.Equal(dxt1Block, tex.RawData);
+        Assert.Equal(TextureCodec.DXT1, tex.RawFormat);
+    }
+
+    [Fact]
+    public void SceneLoader_resolves_colliding_stream_basenames_by_full_path_and_rejects_overflow()
+    {
+        byte[] bytesA = { 0xAA, 0x01, 0x02, 0x03 };
+        byte[] bytesB = { 0xBB, 0x04, 0x05, 0x06 };
+        var entries = new List<(string, byte[])>
+        {
+            ("dirA/shared.resS", bytesA),
+            ("dirB/shared.resS", bytesB),
+        };
+        var loader = new SceneLoader(entries, alc: null, new StubHydrator(), log: null);
+        var readStream = typeof(SceneLoader).GetMethod("ReadStream",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        byte[]? resA = (byte[]?)readStream.Invoke(loader, new object[] { new StreamInfo("archive:/dirA/shared.resS", 0, 4) });
+        byte[]? resB = (byte[]?)readStream.Invoke(loader, new object[] { new StreamInfo("archive:/dirB/shared.resS", 0, 4) });
+        byte[]? ambiguous = (byte[]?)readStream.Invoke(loader, new object[] { new StreamInfo("shared.resS", 0, 4) });
+        byte[]? overflow = (byte[]?)readStream.Invoke(loader, new object[] { new StreamInfo("archive:/dirA/shared.resS", long.MaxValue - 1, 4) });
+
+        Assert.Equal(bytesA, resA);
+        Assert.Equal(bytesB, resB);
+        Assert.Null(ambiguous);
+        Assert.Null(overflow);
+    }
+
+    // ---- Real bundles through the loader ----------------------------------------------------------------------
+
+    private static LoadedScene LoadFirstLevel(string path, out SceneLoader loader)
+    {
+        BundleFile bundle = BundleReader.Open(path);
+        loader = new SceneLoader(bundle, alc: null, new StubHydrator(), log: null);
+        return loader.LoadLevel(0);
+    }
+
+    private static IEnumerable<UE.Mesh> MeshesOf(LoadedScene scene)
+    {
+        var stack = new Stack<UE.Transform>();
+        var seen = new HashSet<UE.Transform>(ReferenceEqualityComparer.Instance);
+        foreach (UE.GameObject root in scene.RootObjects)
+        {
+            stack.Push(root.transform);
+        }
+
+        while (stack.Count > 0)
+        {
+            UE.Transform t = stack.Pop();
+            if (!seen.Add(t))
+            {
+                continue; // the loader tolerates cyclic references; never walk a node twice
+            }
+
+            foreach (UE.Component c in t.gameObject.m_Components)
+            {
+                if (c is UE.MeshFilter mf && (mf.sharedMesh ?? mf.mesh) is { } m)
+                {
+                    yield return m;
+                }
+                else if (c is UE.SkinnedMeshRenderer smr && smr.sharedMesh is { } sm)
+                {
+                    yield return sm;
+                }
+            }
+
+            foreach (UE.Transform child in t.m_Children)
+            {
+                stack.Push(child);
+            }
+        }
+    }
+
+    [SkippableTheory]
+    [InlineData("angry-bots.unity3d")]
+    [InlineData("lego-star-wars-yoda-chronicles.unity3d")]
+    [InlineData("slender-eight-pages.unity3d")]
+    [InlineData("tropical-skiing.unity3d")]
+    public void Real_bundle_meshes_have_valid_indices(string name)
+    {
+        string path = TestBundles.Require(name);
+
+        LoadedScene scene = LoadFirstLevel(path, out SceneLoader loader);
+        var meshes = new List<UE.Mesh>(MeshesOf(scene));
+        for (int level = 1; level < loader.LevelCount; level++)
+        {
+            meshes.AddRange(MeshesOf(loader.LoadLevel(level)));
+        }
+
+        List<UE.Mesh> decoded = meshes.Where(m => m.vertexCount > 0).ToList();
+        if (name is "angry-bots.unity3d" or "lego-star-wars-yoda-chronicles.unity3d")
+        {
+            Assert.NotEmpty(decoded); // these bundles ship modern VertexData meshes
+        }
+
+        foreach (UE.Mesh m in decoded)
+        {
+            for (int s = 0; s < m.subMeshCount; s++)
+            {
+                int[] tris = m.GetTriangles(s);
+                Assert.Equal(0, tris.Length % 3);
+                Assert.All(tris, i => Assert.InRange(i, 0, m.vertexCount - 1));
+            }
+        }
+    }
+
+    [SkippableFact]
+    public void Lego_loads_dxt_textures_without_format_warning()
+    {
+        string path = TestBundles.Require("lego-star-wars-yoda-chronicles.unity3d");
+
+        LoadFirstLevel(path, out SceneLoader loader);
+        Assert.DoesNotContain(loader.Warnings, w => w.Contains("format 10", StringComparison.Ordinal));
+    }
+
+    [SkippableTheory]
+    [InlineData("angry-bots.unity3d")]
+    [InlineData("lego-star-wars-yoda-chronicles.unity3d")]
+    [InlineData("slender-eight-pages.unity3d")]
+    [InlineData("tropical-skiing.unity3d")]
+    public void Real_bundle_loader_has_no_gap_warnings(string name)
+    {
+        string path = TestBundles.Require(name);
+
+        LoadFirstLevel(path, out SceneLoader loader);
+        for (int level = 1; level < loader.LevelCount; level++)
+        {
+            loader.LoadLevel(level);
+        }
+
+        // Gap kinds from issue #31 must be gone. Other warnings (unresolved game scripts, null scripts) are out of scope.
+        Assert.DoesNotContain(loader.Warnings, w => w.Contains("built-in class", StringComparison.Ordinal));
+        Assert.DoesNotContain(loader.Warnings, w => w.Contains("is not decoded", StringComparison.Ordinal));
+        Assert.DoesNotContain(loader.Warnings, w => w.Contains("external '", StringComparison.Ordinal));
+        Assert.DoesNotContain(loader.Warnings, w => w.Contains("mesh", StringComparison.Ordinal));
+    }
+}

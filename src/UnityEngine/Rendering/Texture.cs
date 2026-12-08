@@ -49,6 +49,11 @@ namespace UnityEngine
         private Color[] _pixels;
         private TextureFormat _format;
 
+        // Top-mip bytes exactly as stored in the bundle, set only for block-compressed (DXT) textures so the
+        // renderer can upload them directly. RawFormat is the Unity TextureFormat id (10 = DXT1, 12 = DXT5).
+        internal byte[] RawData;
+        internal int RawFormat;
+
         public Texture2D(int width, int height)
             : this(width, height, TextureFormat.RGBA32, true)
         {
