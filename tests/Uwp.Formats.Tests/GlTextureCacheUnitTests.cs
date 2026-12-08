@@ -273,4 +273,56 @@ public class GlTextureCacheUnitTests
         Assert.NotNull(reason);
         Assert.Contains("999", reason);
     }
+
+    [Fact]
+    public void ShimRawData_UploadsCompressedWithoutRawProvider_AndClearsOnApply()
+    {
+        var gl = new FakeGl { S3tcSupported = true };
+        using var cache = new GlTextureCache(gl);
+
+        byte[] dxt1 = { 0x00, 0xF8, 0x1F, 0x00, 0x04, 0x00, 0x00, 0x00 };
+        var tex = new UE.Texture2D(4, 4, UE.TextureFormat.DXT1, false)
+        {
+            RawData = dxt1,
+            RawFormat = UnityTextureFormat.DXT1
+        };
+
+        uint name = cache.Get(tex);
+        Assert.NotEqual(0u, name);
+        Assert.Single(gl.UploadedCompressed);
+        Assert.Equal(dxt1, gl.UploadedCompressed[0].Data);
+        Assert.Empty(gl.Uploaded2D);
+
+        // Mutating pixels + Apply() clears RawData/RawFormat and re-uploads RGBA8.
+        tex.SetPixel(0, 0, new UE.Color(0f, 1f, 0f, 1f));
+        tex.Apply();
+        Assert.Null(tex.RawData);
+        Assert.Equal(0, tex.RawFormat);
+
+        Assert.Equal(name, cache.Get(tex));
+        Assert.Single(gl.Uploaded2D);
+        Assert.Equal(new byte[] { 0, 255, 0, 255 }, gl.Uploaded2D[0].Data[..4]);
+    }
+
+    [Fact]
+    public void ShimRawData_DecodesOnCpuWhenS3tcUnavailable()
+    {
+        var gl = new FakeGl { S3tcSupported = false };
+        using var cache = new GlTextureCache(gl);
+
+        // Red / blue endpoints, texel 0 = red (idx 0), texel 1 = blue (idx 1).
+        byte[] dxt1 = { 0x00, 0xF8, 0x1F, 0x00, 0x04, 0x00, 0x00, 0x00 };
+        var tex = new UE.Texture2D(4, 4, UE.TextureFormat.DXT1, false)
+        {
+            RawData = dxt1,
+            RawFormat = UnityTextureFormat.DXT1
+        };
+
+        uint name = cache.Get(tex);
+        Assert.NotEqual(0u, name);
+        Assert.Empty(gl.UploadedCompressed);
+        Assert.Single(gl.Uploaded2D);
+        Assert.Equal(new byte[] { 255, 0, 0, 255 }, gl.Uploaded2D[0].Data[0..4]);
+        Assert.Equal(new byte[] { 0, 0, 255, 255 }, gl.Uploaded2D[0].Data[4..8]);
+    }
 }

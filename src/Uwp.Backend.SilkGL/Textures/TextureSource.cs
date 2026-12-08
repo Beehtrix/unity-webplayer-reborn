@@ -49,13 +49,13 @@ public interface ITextureDataSource
 }
 
 /// <summary>
-/// Default source for shim textures. It reads Texture2D.GetPixels() (Color floats, row 0 = bottom) and
-/// converts them to RGBA8, so it works before the loader stores raw bytes.
+/// Default source for shim textures. Consumes <see cref="UE.Texture2D.RawData"/> /
+/// <see cref="UE.Texture2D.RawFormat"/> directly when populated by the asset loader (e.g. DXT1/DXT5 top mip),
+/// otherwise reads <see cref="UE.Texture2D.GetPixels()"/> (Color floats, row 0 = bottom) as RGBA32.
 /// </summary>
 /// <remarks>
-/// Hook point for raw data: set <see cref="RawProvider"/> to supply <see cref="TextureImage"/> values
-/// built from the original file bytes (compressed DXT levels, mip chains, real format). The provider is
-/// consulted first and is a plain delegate, so no reflection is needed on the shim side.
+/// Hook point for custom raw data: set <see cref="RawProvider"/> to supply <see cref="TextureImage"/> values
+/// (for example multi-mip chains or custom formats); it is consulted before the shim texture fields.
 /// </remarks>
 public sealed class ShimTextureDataSource : ITextureDataSource
 {
@@ -70,6 +70,12 @@ public sealed class ShimTextureDataSource : ITextureDataSource
 
         if (texture is not UE.Texture2D tex) return null;
         if (tex.width <= 0 || tex.height <= 0) return null;
+
+        if (tex.RawData is { Length: > 0 } rawData && tex.RawFormat != 0)
+        {
+            return new TextureImage(tex.width, tex.height, tex.RawFormat, 1,
+                tex.wrapMode, tex.filterMode, new[] { rawData });
+        }
 
         byte[] rgba = FromColors(tex.GetPixels());
         return new TextureImage(tex.width, tex.height, UnityTextureFormat.RGBA32, 1,

@@ -1,7 +1,9 @@
 #nullable enable
 
 using System;
+using System.Runtime.InteropServices;
 using System.Threading;
+using Silk.NET.Core.Contexts;
 using Silk.NET.Maths;
 using Silk.NET.OpenGL;
 using Silk.NET.Windowing;
@@ -11,52 +13,140 @@ using UE = UnityEngine;
 namespace Uwp.Formats.Tests;
 
 /// <summary>
-/// Marks a test that requires a live OpenGL 3.3 core context. Explicitly skips in xUnit when running on
-/// macOS off the main thread (unless UWP_GL_INLINE=1 is set by a main-thread harness) or on headless Linux
-/// without DISPLAY/WAYLAND_DISPLAY, rather than silently returning and reporting a false pass.
+/// Marks a test that requires a live OpenGL core context. On macOS, probes an offscreen CGL 4.1 core
+/// context (which works on any thread, unlike GLFW). On Linux without DISPLAY/WAYLAND_DISPLAY or when no
+/// GL context can be created, xUnit explicitly reports the test as Skipped instead of falsely passing.
 /// </summary>
 internal sealed class GlFactAttribute : FactAttribute
 {
+    private static readonly Lazy<string?> UnavailableReason = new(() =>
+    {
+        if (OperatingSystem.IsMacOS())
+        {
+            return CglContext.Probe();
+        }
+        if (OperatingSystem.IsLinux() &&
+            string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DISPLAY")) &&
+            string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY")))
+        {
+            return "No DISPLAY or WAYLAND_DISPLAY available for OpenGL window creation.";
+        }
+        return null;
+    });
+
     public GlFactAttribute()
     {
-        bool inline = Environment.GetEnvironmentVariable("UWP_GL_INLINE") == "1";
-        if (OperatingSystem.IsMacOS() && !inline)
-        {
-            Skip = "GLFW on macOS requires the main thread (run via main-thread harness with UWP_GL_INLINE=1).";
-        }
-        else if (OperatingSystem.IsLinux() &&
-                 string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DISPLAY")) &&
-                 string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY")))
-        {
-            Skip = "No DISPLAY or WAYLAND_DISPLAY available for OpenGL window creation.";
-        }
+        string? reason = UnavailableReason.Value;
+        if (reason is not null) Skip = reason;
     }
 }
 
 /// <summary>
-/// Real OpenGL upload + readback integration tests through a hidden GL 3.3 core window.
+/// Offscreen macOS CGL 4.1 core context (works on any thread inside xUnit, no GLFW window needed).
+/// </summary>
+internal sealed class CglContext : IDisposable
+{
+    private const string Framework = "/System/Library/Frameworks/OpenGL.framework/OpenGL";
+    private const int kCGLPFAAccelerated = 73;
+    private const int kCGLPFAOpenGLProfile = 99;
+    private const int kCGLOGLPVersion_GL4_Core = 0x4100;
+
+    [DllImport(Framework)] private static extern int CGLChoosePixelFormat(int[] attribs, out IntPtr pix, out int npix);
+    [DllImport(Framework)] private static extern int CGLCreateContext(IntPtr pix, IntPtr share, out IntPtr ctx);
+    [DllImport(Framework)] private static extern int CGLSetCurrentContext(IntPtr ctx);
+    [DllImport(Framework)] private static extern int CGLDestroyContext(IntPtr ctx);
+    [DllImport(Framework)] private static extern int CGLDestroyPixelFormat(IntPtr pix);
+
+    private readonly IntPtr _ctx;
+
+    private CglContext(IntPtr ctx, GL gl)
+    {
+        _ctx = ctx;
+        Gl = gl;
+    }
+
+    public GL Gl { get; }
+
+    public static string? Probe()
+    {
+        try
+        {
+            int[] attribs = { kCGLPFAAccelerated, kCGLPFAOpenGLProfile, kCGLOGLPVersion_GL4_Core, 0 };
+            if (CGLChoosePixelFormat(attribs, out IntPtr pix, out int npix) != 0 || pix == IntPtr.Zero || npix == 0)
+                return "CGLChoosePixelFormat failed (no GL core renderer).";
+            int err = CGLCreateContext(pix, IntPtr.Zero, out IntPtr ctx);
+            CGLDestroyPixelFormat(pix);
+            if (err != 0 || ctx == IntPtr.Zero)
+                return $"CGLCreateContext failed (error {err}).";
+            CGLDestroyContext(ctx);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return $"No macOS CGL context ({ex.GetType().Name}: {ex.Message}).";
+        }
+    }
+
+    public static CglContext Create()
+    {
+        int[] attribs = { kCGLPFAAccelerated, kCGLPFAOpenGLProfile, kCGLOGLPVersion_GL4_Core, 0 };
+        if (CGLChoosePixelFormat(attribs, out IntPtr pix, out int npix) != 0 || pix == IntPtr.Zero || npix == 0)
+            throw new InvalidOperationException("CGLChoosePixelFormat failed.");
+        int err = CGLCreateContext(pix, IntPtr.Zero, out IntPtr ctx);
+        CGLDestroyPixelFormat(pix);
+        if (err != 0 || ctx == IntPtr.Zero)
+            throw new InvalidOperationException($"CGLCreateContext failed (error {err}).");
+        if (CGLSetCurrentContext(ctx) != 0)
+        {
+            CGLDestroyContext(ctx);
+            throw new InvalidOperationException("CGLSetCurrentContext failed.");
+        }
+        IntPtr lib = NativeLibrary.Load(Framework);
+        GL gl = GL.GetApi(new LamdaNativeContext(name =>
+            NativeLibrary.TryGetExport(lib, name, out IntPtr proc) ? proc : IntPtr.Zero));
+        return new CglContext(ctx, gl);
+    }
+
+    public void Dispose()
+    {
+        CGLSetCurrentContext(IntPtr.Zero);
+        CGLDestroyContext(_ctx);
+    }
+}
+
+/// <summary>
+/// Real OpenGL upload + readback integration tests (offscreen CGL on macOS, hidden GL 3.3 window elsewhere).
 /// </summary>
 public class GlTextureCacheTests
 {
     private sealed class Ctx : IDisposable
     {
-        public Ctx(IWindow window, GL gl)
+        private readonly IDisposable _owner;
+
+        public Ctx(IDisposable owner, GL gl)
         {
-            Window = window;
+            _owner = owner;
             Gl = gl;
         }
 
-        public IWindow Window { get; }
         public GL Gl { get; }
 
-        public void Dispose() => Window.Dispose();
+        public void Dispose() => _owner.Dispose();
     }
 
     private static void RunWithGl(Action<Ctx> body)
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            using CglContext cgl = CglContext.Create();
+            using var ctx = new Ctx(cgl, cgl.Gl);
+            body(ctx);
+            return;
+        }
+
         if (Environment.GetEnvironmentVariable("UWP_GL_INLINE") == "1")
         {
-            using Ctx inline = CreateContext();
+            using Ctx inline = CreateWindowContext();
             body(inline);
             return;
         }
@@ -66,7 +156,7 @@ public class GlTextureCacheTests
         {
             try
             {
-                using Ctx ctx = CreateContext();
+                using Ctx ctx = CreateWindowContext();
                 body(ctx);
             }
             catch (Exception ex)
@@ -82,7 +172,7 @@ public class GlTextureCacheTests
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
 
-    private static Ctx CreateContext()
+    private static Ctx CreateWindowContext()
     {
         var options = WindowOptions.Default;
         options.IsVisible = false;
@@ -157,7 +247,7 @@ public class GlTextureCacheTests
     }
 
     [GlFact]
-    public void Dxt1EndpointTexelsMatchInBothNativeAndCpuPaths()
+    public void Dxt1FromShimRawDataUploadsThroughBothNativeAndCpuPaths()
     {
         RunWithGl(ctx =>
         {
@@ -165,12 +255,17 @@ public class GlTextureCacheTests
             byte[] block = { 0x00, 0xF8, 0x1F, 0x00, 0x04, 0x00, 0x00, 0x00 };
             foreach (bool forceCpu in new[] { false, true })
             {
-                var image = new TextureImage(4, 4, UnityTextureFormat.DXT1, 1,
-                    UE.TextureWrapMode.Clamp, UE.FilterMode.Point, new[] { block });
-                var source = new ShimTextureDataSource { RawProvider = _ => image };
-                using var cacheWithSource = new GlTextureCache(ctx.Gl, source) { ForceCpuDecode = forceCpu };
+                using var cache = new GlTextureCache(ctx.Gl) { ForceCpuDecode = forceCpu };
+                var tex = new UE.Texture2D(4, 4, UE.TextureFormat.DXT1, false)
+                {
+                    wrapMode = UE.TextureWrapMode.Clamp,
+                    filterMode = UE.FilterMode.Point,
+                    RawData = block,
+                    RawFormat = UnityTextureFormat.DXT1
+                };
 
-                uint name = cacheWithSource.Get(new UE.Texture2D(4, 4, UE.TextureFormat.RGBA32, false));
+                uint name = cache.Get(tex);
+                Assert.NotEqual(cache.White, name);
                 byte[] rgba = ReadRgba(ctx.Gl, name, 4, 4);
                 Assert.Equal(new byte[] { 255, 0, 0, 255 }, Texel(rgba, 0, 0, 4));
                 Assert.Equal(new byte[] { 0, 0, 255, 255 }, Texel(rgba, 1, 0, 4));

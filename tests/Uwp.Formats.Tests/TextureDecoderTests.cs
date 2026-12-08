@@ -198,9 +198,35 @@ public class TextureDecoderTests
     public void ShimSourceRawProviderWins()
     {
         var tex = new UE.Texture2D(1, 1, UE.TextureFormat.RGBA32, false);
+        tex.RawData = new byte[8];
+        tex.RawFormat = UnityTextureFormat.DXT1;
         var raw = new TextureImage(4, 4, UnityTextureFormat.DXT1, 1, UE.TextureWrapMode.Repeat,
             UE.FilterMode.Point, new byte[][] { new byte[8] });
         var source = new ShimTextureDataSource { RawProvider = t => ReferenceEquals(t, tex) ? raw : null };
         Assert.Same(raw, source.Resolve(tex));
+    }
+
+    [Fact]
+    public void ShimSourceReadsTexture2DRawDataAndRawFormatDirectly()
+    {
+        byte[] dxt1 = { 0x00, 0xF8, 0x1F, 0x00, 0xE4, 0x00, 0x00, 0x00 };
+        var tex = new UE.Texture2D(4, 4, UE.TextureFormat.DXT1, false)
+        {
+            wrapMode = UE.TextureWrapMode.Clamp,
+            filterMode = UE.FilterMode.Point,
+            RawData = dxt1,
+            RawFormat = UnityTextureFormat.DXT1
+        };
+
+        TextureImage? img = new ShimTextureDataSource().Resolve(tex);
+        Assert.NotNull(img);
+        Assert.Equal(4, img!.Width);
+        Assert.Equal(4, img.Height);
+        Assert.Equal(UnityTextureFormat.DXT1, img.UnityFormat);
+        Assert.Equal(1, img.MipCount);
+        Assert.Equal(UE.TextureWrapMode.Clamp, img.Wrap);
+        Assert.Equal(UE.FilterMode.Point, img.Filter);
+        Assert.Single(img.Levels);
+        Assert.Same(dxt1, img.Levels[0]);
     }
 }
