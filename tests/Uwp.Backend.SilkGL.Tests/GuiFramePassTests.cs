@@ -7,6 +7,8 @@ using Uwp.Runtime.Player;
 using UnityEngine;
 using Xunit;
 
+[assembly: CollectionBehavior(DisableTestParallelization = true)]
+
 namespace Uwp.Backend.SilkGL.Tests
 {
     public class GuiFramePassTests
