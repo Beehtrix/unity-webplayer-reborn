@@ -101,6 +101,13 @@ namespace UnityEngine
     {
         private static IGuiBackend _gui = new NullGuiBackend();
         private static IRenderBackend _draw = new NullRenderBackend();
+        private static readonly DispatchRenderBackend _dispatch = new DispatchRenderBackend();
+
+        /// <summary>Raised whenever <see cref="IRenderBackend.TextureChanged"/> is called.</summary>
+        internal static event Action<Texture> TextureChanged;
+
+        /// <summary>Raised when a <see cref="Texture"/> is destroyed via Object.Destroy / DestroyImmediate.</summary>
+        internal static event Action<Texture> TextureDestroyed;
 
         internal static IGuiBackend Gui
         {
@@ -110,8 +117,45 @@ namespace UnityEngine
 
         internal static IRenderBackend Draw
         {
-            get { return _draw; }
+            get { return _dispatch; }
             set { _draw = value ?? new NullRenderBackend(); }
+        }
+
+        internal static void NotifyTextureDestroyed(Texture texture)
+        {
+            Action<Texture> handlers = TextureDestroyed;
+            if (handlers != null) handlers(texture);
+        }
+
+        private sealed class DispatchRenderBackend : IRenderBackend
+        {
+            public void RenderCamera(Camera camera, Shader replacementShader, string replacementTag)
+                => _draw.RenderCamera(camera, replacementShader, replacementTag);
+
+            public void Blit(Texture source, RenderTexture destination, Material material, int pass)
+                => _draw.Blit(source, destination, material, pass);
+
+            public void BlitMultiTap(Texture source, RenderTexture destination, Material material, Vector2[] offsets)
+                => _draw.BlitMultiTap(source, destination, material, offsets);
+
+            public void TextureChanged(Texture texture)
+            {
+                _draw.TextureChanged(texture);
+                Action<Texture> handlers = RenderHooks.TextureChanged;
+                if (handlers != null) handlers(texture);
+            }
+
+            public void ReadPixels(Texture2D target, Rect source, int destX, int destY)
+                => _draw.ReadPixels(target, source, destX, destY);
+
+            public void GLImmediate(int mode, Vector3[] vertices, Vector2[] texCoords, bool revertBackfacing)
+                => _draw.GLImmediate(mode, vertices, texCoords, revertBackfacing);
+
+            public void GizmoLine(Vector3 from, Vector3 to, Color color)
+                => _draw.GizmoLine(from, to, color);
+
+            public bool SetPass(Material material, int pass)
+                => _draw.SetPass(material, pass);
         }
     }
 }

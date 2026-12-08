@@ -1,3 +1,6 @@
+#nullable enable
+
+using System;
 using System.Threading;
 using Silk.NET.Maths;
 using Silk.NET.OpenGL;
@@ -8,8 +11,30 @@ using UE = UnityEngine;
 namespace Uwp.Formats.Tests;
 
 /// <summary>
-/// GL upload + readback through a hidden GL 3.3 core window. Each test returns early (and logs) when no
-/// context can be created, for example on a headless CI runner or when GLFW refuses to init off the main thread.
+/// Marks a test that requires a live OpenGL 3.3 core context. Explicitly skips in xUnit when running on
+/// macOS off the main thread (unless UWP_GL_INLINE=1 is set by a main-thread harness) or on headless Linux
+/// without DISPLAY/WAYLAND_DISPLAY, rather than silently returning and reporting a false pass.
+/// </summary>
+internal sealed class GlFactAttribute : FactAttribute
+{
+    public GlFactAttribute()
+    {
+        bool inline = Environment.GetEnvironmentVariable("UWP_GL_INLINE") == "1";
+        if (OperatingSystem.IsMacOS() && !inline)
+        {
+            Skip = "GLFW on macOS requires the main thread (run via main-thread harness with UWP_GL_INLINE=1).";
+        }
+        else if (OperatingSystem.IsLinux() &&
+                 string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DISPLAY")) &&
+                 string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY")))
+        {
+            Skip = "No DISPLAY or WAYLAND_DISPLAY available for OpenGL window creation.";
+        }
+    }
+}
+
+/// <summary>
+/// Real OpenGL upload + readback integration tests through a hidden GL 3.3 core window.
 /// </summary>
 public class GlTextureCacheTests
 {
@@ -27,27 +52,12 @@ public class GlTextureCacheTests
         public void Dispose() => Window.Dispose();
     }
 
-    private static volatile bool s_glHung;
-
-    /// <summary>
-    /// Runs <paramref name="body"/> on one background thread that owns the GL context (contexts are thread-bound).
-    /// GLFW on macOS wants the main thread, so window creation can hang off it. A timeout turns that into a
-    /// logged skip instead of a stuck test run; the abandoned thread is a background thread and does not block exit.
-    /// </summary>
     private static void RunWithGl(Action<Ctx> body)
     {
-        // Harness escape hatch: a console app that already runs on the main thread sets UWP_GL_INLINE=1.
         if (Environment.GetEnvironmentVariable("UWP_GL_INLINE") == "1")
         {
-            using Ctx? inline = TryCreateContext();
-            if (inline is not null) body(inline);
-            return;
-        }
-
-        // Once a worker hangs, do not wait again for every later test in this run.
-        if (s_glHung)
-        {
-            Console.WriteLine("[GlTextureCacheTests] skipped: an earlier GL worker hung (no usable context off the main thread)");
+            using Ctx inline = CreateContext();
+            body(inline);
             return;
         }
 
@@ -56,8 +66,7 @@ public class GlTextureCacheTests
         {
             try
             {
-                using Ctx? ctx = TryCreateContext();
-                if (ctx is null) return;
+                using Ctx ctx = CreateContext();
                 body(ctx);
             }
             catch (Exception ex)
@@ -68,34 +77,23 @@ public class GlTextureCacheTests
         { IsBackground = true };
         worker.Start();
         if (!worker.Join(TimeSpan.FromSeconds(20)))
-        {
-            s_glHung = true;
-            Console.WriteLine("[GlTextureCacheTests] skipped: GL worker did not finish (no usable context off the main thread)");
-            return;
-        }
-        if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+            Assert.Fail("GL worker timed out waiting for OpenGL context creation.");
+        if (failure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
 
-    private static Ctx? TryCreateContext()
+    private static Ctx CreateContext()
     {
-        try
-        {
-            var options = WindowOptions.Default;
-            options.IsVisible = false;
-            options.Size = new Vector2D<int>(16, 16);
-            options.Title = "uwp-texture-tests";
-            options.API = new GraphicsAPI(ContextAPI.OpenGL, ContextProfile.Core, ContextFlags.ForwardCompatible,
-                new APIVersion(3, 3));
-            IWindow window = Window.Create(options);
-            window.Initialize();
-            GL gl = GL.GetApi(window);
-            return new Ctx(window, gl);
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[GlTextureCacheTests] skipped: no GL context ({ex.GetType().Name}: {ex.Message})");
-            return null;
-        }
+        var options = WindowOptions.Default;
+        options.IsVisible = false;
+        options.Size = new Vector2D<int>(16, 16);
+        options.Title = "uwp-texture-tests";
+        options.API = new GraphicsAPI(ContextAPI.OpenGL, ContextProfile.Core, ContextFlags.ForwardCompatible,
+            new APIVersion(3, 3));
+        IWindow window = Window.Create(options);
+        window.Initialize();
+        GL gl = GL.GetApi(window);
+        return new Ctx(window, gl);
     }
 
     private static byte[] ReadRgba(GL gl, uint name, int width, int height)
@@ -112,8 +110,8 @@ public class GlTextureCacheTests
         return new[] { rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3] };
     }
 
-    [Fact]
-    public void Rgba32UploadReadsBackBottomFirstAndInvalidateReuploads()
+    [GlFact]
+    public void Rgba32UploadReadsBackBottomFirstAndApplyReuploads()
     {
         RunWithGl(ctx =>
         {
@@ -137,13 +135,13 @@ public class GlTextureCacheTests
             Assert.Equal(new byte[] { 255, 255, 255, 128 }, Texel(rgba, 1, 1, 2));
 
             tex.SetPixel(0, 0, new UE.Color(0f, 0f, 0f, 1f));
-            cache.Invalidate(tex);
+            tex.Apply();
             Assert.Equal(name, cache.Get(tex));
             Assert.Equal(new byte[] { 0, 0, 0, 255 }, Texel(ReadRgba(ctx.Gl, name, 2, 2), 0, 0, 2));
         });
     }
 
-    [Fact]
+    [GlFact]
     public void NullAndUnsupportedTexturesMapToOneByOneWhite()
     {
         RunWithGl(ctx =>
@@ -158,7 +156,7 @@ public class GlTextureCacheTests
         });
     }
 
-    [Fact]
+    [GlFact]
     public void Dxt1EndpointTexelsMatchInBothNativeAndCpuPaths()
     {
         RunWithGl(ctx =>
@@ -180,7 +178,7 @@ public class GlTextureCacheTests
         });
     }
 
-    [Fact]
+    [GlFact]
     public void Dxt5MipChainUploadsEveryLevel()
     {
         RunWithGl(ctx =>

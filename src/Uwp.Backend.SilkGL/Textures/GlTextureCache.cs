@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using Silk.NET.OpenGL;
 using UE = UnityEngine;
@@ -18,10 +19,11 @@ namespace Uwp.Backend.SilkGL.Textures;
 /// Anything else, and null, maps to the 1x1 white texture.
 /// Row order: Unity stores rows bottom first, which is what GL expects for t = 0 at the bottom, so no flip is applied.
 /// Wrap maps Repeat/Clamp/Mirror to GL; MirrorOnce is approximated with ClampToEdge (no GL 3.3 equivalent).
-/// Textures are cached by reference. Call <see cref="Invalidate"/> to re-upload on the next Get.
-/// Known limit: entries are not evicted when a shim texture is destroyed; they are freed on <see cref="Dispose"/>.
+/// Textures are cached by reference. Subscribes to <see cref="UE.RenderHooks.TextureChanged"/> for automatic
+/// invalidation on <see cref="UE.Texture2D.Apply()"/> and <see cref="UE.RenderHooks.TextureDestroyed"/> for
+/// GL-thread eviction when textures are destroyed.
 /// </remarks>
-internal sealed unsafe class GlTextureCache : IGlTextureCache
+public sealed class GlTextureCache : IGlTextureCache
 {
     private const uint GL_COMPRESSED_RGB_S3TC_DXT1_EXT = 0x83F0;
     private const uint GL_COMPRESSED_RGBA_S3TC_DXT5_EXT = 0x83F3;
@@ -31,31 +33,66 @@ internal sealed unsafe class GlTextureCache : IGlTextureCache
     private const uint GL_LINEAR_MIPMAP_NEAREST = 0x2701;
     private const uint GL_LINEAR_MIPMAP_LINEAR = 0x2703;
 
-    private readonly GL _gl;
+    private readonly IGlTextureApi _gl;
     private readonly ITextureDataSource _source;
     private readonly Dictionary<UE.Texture, Entry> _entries = new(ReferenceEqualityComparer.Instance);
+    private readonly ConcurrentQueue<UE.Texture> _pendingEvictions = new();
     private uint _white;
     private bool _disposed;
     private bool? _s3tc;
+    private bool _forceCpuDecode;
 
     public GlTextureCache(GL gl, ITextureDataSource? source = null)
+        : this(new SilkGlTextureApi(gl ?? throw new ArgumentNullException(nameof(gl))), source)
+    {
+    }
+
+    internal GlTextureCache(IGlTextureApi gl, ITextureDataSource? source = null)
     {
         _gl = gl ?? throw new ArgumentNullException(nameof(gl));
         _source = source ?? new ShimTextureDataSource();
+        UE.RenderHooks.TextureChanged += Invalidate;
+        UE.RenderHooks.TextureDestroyed += EnqueueEviction;
     }
 
     /// <summary>
-    /// When true, DXT data is always decoded on the CPU even if S3TC is available. Useful for testing the fallback.
+    /// When true, DXT data is always decoded on the CPU even if S3TC is available. Toggling marks cached
+    /// compressed textures dirty so they re-upload with the new path on the next <see cref="Get"/>.
     /// </summary>
-    public bool ForceCpuDecode { get; set; }
+    public bool ForceCpuDecode
+    {
+        get => _forceCpuDecode;
+        set
+        {
+            if (_forceCpuDecode == value) return;
+            _forceCpuDecode = value;
+            foreach (Entry entry in _entries.Values)
+            {
+                if (entry.IsCompressed)
+                {
+                    entry.Dirty = true;
+                    entry.Failed = false;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Optional diagnostic callback invoked whenever a texture upload fails and falls back to <see cref="White"/>.
+    /// </summary>
+    public Action<UE.Texture, string>? OnUploadFailed { get; set; }
 
     /// <summary>True when GL_EXT_texture_compression_s3tc is exposed by the current context (queried once).</summary>
-    public bool SupportsS3tc => _s3tc ??= QueryS3tc();
+    public bool SupportsS3tc => _s3tc ??= _gl.SupportsExtension("GL_EXT_texture_compression_s3tc");
+
+    /// <summary>Number of textures currently tracked by the cache (excluding the white fallback).</summary>
+    public int CachedCount => _entries.Count;
 
     public uint White
     {
         get
         {
+            ThrowIfDisposed();
             if (_white == 0) _white = CreateWhite();
             return _white;
         }
@@ -64,26 +101,63 @@ internal sealed unsafe class GlTextureCache : IGlTextureCache
     public uint Get(UE.Texture? texture)
     {
         ThrowIfDisposed();
-        if (texture is null) return White;
+        PruneDestroyed();
+        if (texture is null || texture.IsDestroyed) return White;
 
         if (!_entries.TryGetValue(texture, out Entry? entry))
         {
-            entry = new Entry(_gl.GenTexture());
+            entry = new Entry();
             _entries[texture] = entry;
             entry.Dirty = true;
         }
 
         if (entry.Dirty)
         {
-            entry.Dirty = false;
             if (entry.Name == 0) entry.Name = _gl.GenTexture();
-            bool ok = Upload(entry.Name, texture);
+            bool ok;
+            int mipCount;
+            bool isCompressed;
+            try
+            {
+                ok = Upload(entry.Name, texture, out mipCount, out isCompressed);
+            }
+            catch
+            {
+                _gl.DeleteTexture(entry.Name);
+                entry.Name = 0;
+                entry.Dirty = true;
+                throw;
+            }
+
+            entry.Dirty = false;
             if (!ok)
             {
                 _gl.DeleteTexture(entry.Name);
                 entry.Name = 0;
                 entry.Failed = true;
             }
+            else
+            {
+                entry.Failed = false;
+                entry.MipCount = mipCount;
+                entry.IsCompressed = isCompressed;
+                entry.LastWrap = texture.wrapMode;
+                entry.LastFilter = texture.filterMode;
+            }
+        }
+        else if (!entry.Failed && (entry.LastWrap != texture.wrapMode || entry.LastFilter != texture.filterMode))
+        {
+            int prev = BindTexture2D(entry.Name);
+            try
+            {
+                SetParameters(entry.MipCount, texture.wrapMode, texture.filterMode);
+            }
+            finally
+            {
+                RestoreBinding(prev);
+            }
+            entry.LastWrap = texture.wrapMode;
+            entry.LastFilter = texture.filterMode;
         }
 
         return entry.Failed ? White : entry.Name;
@@ -92,7 +166,7 @@ internal sealed unsafe class GlTextureCache : IGlTextureCache
     /// <summary>Marks the texture dirty so the next Get re-uploads it. Unknown textures are ignored.</summary>
     public void Invalidate(UE.Texture texture)
     {
-        if (texture is null) return;
+        if (texture is null || _disposed) return;
         if (_entries.TryGetValue(texture, out Entry? entry))
         {
             entry.Dirty = true;
@@ -100,10 +174,30 @@ internal sealed unsafe class GlTextureCache : IGlTextureCache
         }
     }
 
+    /// <summary>
+    /// Deletes GL textures for any shim textures that have been destroyed since the last call.
+    /// Must be called on the GL thread (also invoked automatically by <see cref="Get"/>).
+    /// </summary>
+    public void PruneDestroyed()
+    {
+        ThrowIfDisposed();
+        while (_pendingEvictions.TryDequeue(out UE.Texture? destroyed))
+        {
+            if (_entries.Remove(destroyed, out Entry? entry) && entry.Name != 0)
+            {
+                _gl.DeleteTexture(entry.Name);
+                entry.Name = 0;
+            }
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+        UE.RenderHooks.TextureChanged -= Invalidate;
+        UE.RenderHooks.TextureDestroyed -= EnqueueEviction;
+        while (_pendingEvictions.TryDequeue(out _)) { }
         foreach (Entry entry in _entries.Values)
             if (entry.Name != 0) _gl.DeleteTexture(entry.Name);
         _entries.Clear();
@@ -111,20 +205,20 @@ internal sealed unsafe class GlTextureCache : IGlTextureCache
         _white = 0;
     }
 
+    private void EnqueueEviction(UE.Texture texture)
+    {
+        if (texture is null || _disposed) return;
+        _pendingEvictions.Enqueue(texture);
+    }
+
     private void ThrowIfDisposed()
     {
         if (_disposed) throw new ObjectDisposedException(nameof(GlTextureCache));
     }
 
-    private bool QueryS3tc()
+    private void ReportFailure(UE.Texture texture, string reason)
     {
-        _gl.GetInteger(GetPName.NumExtensions, out int count);
-        for (uint i = 0; i < (uint)count; i++)
-        {
-            string? name = _gl.GetStringS(StringName.Extensions, i);
-            if (string.Equals(name, "GL_EXT_texture_compression_s3tc", StringComparison.Ordinal)) return true;
-        }
-        return false;
+        OnUploadFailed?.Invoke(texture, reason);
     }
 
     private uint CreateWhite()
@@ -144,20 +238,39 @@ internal sealed unsafe class GlTextureCache : IGlTextureCache
         return name;
     }
 
-    private bool Upload(uint name, UE.Texture texture)
+    private bool Upload(uint name, UE.Texture texture, out int uploadedMipCount, out bool isCompressed)
     {
+        uploadedMipCount = 1;
+        isCompressed = false;
+
         TextureImage? img = _source.Resolve(texture);
-        if (img is null || !UnityTextureFormat.IsSupported(img.UnityFormat)) return false;
+        if (img is null)
+        {
+            ReportFailure(texture, "Texture data source returned null.");
+            return false;
+        }
+        if (!UnityTextureFormat.IsSupported(img.UnityFormat))
+        {
+            ReportFailure(texture, $"Unsupported Unity texture format {img.UnityFormat}.");
+            return false;
+        }
 
         bool compressed = UnityTextureFormat.IsCompressed(img.UnityFormat);
-        bool nativeDxt = compressed && !ForceCpuDecode && SupportsS3tc;
+        isCompressed = compressed;
+        if (compressed && img.Levels.Length < img.MipCount)
+        {
+            ReportFailure(texture, $"Compressed texture declared {img.MipCount} mip levels but supplied {img.Levels.Length}.");
+            return false;
+        }
+
+        bool nativeDxt = compressed && !_forceCpuDecode && SupportsS3tc;
+        DrainErrors();
         int prev = BindTexture2D(name);
         try
         {
             if (compressed)
             {
-                int levels = Math.Min(img.MipCount, img.Levels.Length);
-                for (int level = 0; level < levels; level++)
+                for (int level = 0; level < img.MipCount; level++)
                 {
                     int w = UnityTextureFormat.MipDimension(img.Width, level);
                     int h = UnityTextureFormat.MipDimension(img.Height, level);
@@ -165,30 +278,49 @@ internal sealed unsafe class GlTextureCache : IGlTextureCache
                     if (nativeDxt)
                     {
                         int need = UnityTextureFormat.CompressedLevelBytes(img.UnityFormat, w, h);
-                        if (data.Length < need) return false;
+                        if (data.Length < need)
+                        {
+                            ReportFailure(texture, $"Compressed mip {level} length {data.Length} is smaller than required {need} bytes.");
+                            return false;
+                        }
                         UploadCompressed(level, w, h, img.UnityFormat, data, need);
                     }
                     else
                     {
                         byte[]? rgba = TextureDecoders.DecodeCompressed(img.UnityFormat, w, h, data);
-                        if (rgba is null) return false;
+                        if (rgba is null)
+                        {
+                            ReportFailure(texture, $"Failed to decode compressed format {img.UnityFormat} at mip {level}.");
+                            return false;
+                        }
                         Upload2D(level, w, h, rgba);
                     }
                 }
-                SetParameters(levels, img.Wrap, img.Filter);
+                if (CheckUploadError(texture)) return false;
+                SetParameters(img.MipCount, img.Wrap, img.Filter);
+                if (CheckUploadError(texture)) return false;
+                uploadedMipCount = img.MipCount;
             }
             else
             {
                 byte[]? rgba = TextureDecoders.ToRgba8(img.UnityFormat, img.Width, img.Height, img.Levels[0]);
-                if (rgba is null) return false;
+                if (rgba is null)
+                {
+                    ReportFailure(texture, $"Failed to convert uncompressed format {img.UnityFormat} to RGBA8.");
+                    return false;
+                }
                 Upload2D(0, img.Width, img.Height, rgba);
-                if (img.MipCount > 1) _gl.GenerateMipmap(TextureTarget.Texture2D);
+                if (img.MipCount > 1) _gl.GenerateMipmap2D();
+                if (CheckUploadError(texture)) return false;
                 SetParameters(img.MipCount, img.Wrap, img.Filter);
+                if (CheckUploadError(texture)) return false;
+                uploadedMipCount = img.MipCount;
             }
         }
-        catch (ArgumentException)
+        catch (ArgumentException ex)
         {
             // Malformed level data: treat as unsupported and show white.
+            ReportFailure(texture, ex.Message);
             return false;
         }
         finally
@@ -198,26 +330,43 @@ internal sealed unsafe class GlTextureCache : IGlTextureCache
         return true;
     }
 
+    private void DrainErrors()
+    {
+        for (int i = 0; i < 16; i++)
+        {
+            if (_gl.GetError() == GLEnum.NoError) break;
+        }
+    }
+
+    private bool CheckUploadError(UE.Texture texture)
+    {
+        GLEnum err = _gl.GetError();
+        if (err == GLEnum.NoError) return false;
+        DrainErrors();
+        ReportFailure(texture, $"OpenGL error during texture upload: {err}.");
+        return true;
+    }
+
     private void Upload2D(int level, int w, int h, byte[] rgba)
     {
-        _gl.PixelStore(PixelStoreParameter.UnpackAlignment, 1);
-        fixed (byte* p = rgba)
+        int prevAlign = _gl.GetUnpackAlignment();
+        if (prevAlign != 1) _gl.SetUnpackAlignment(1);
+        try
         {
-            _gl.TexImage2D(TextureTarget.Texture2D, level, (int)InternalFormat.Rgba8,
-                (uint)w, (uint)h, 0, PixelFormat.Rgba, PixelType.UnsignedByte, p);
+            _gl.TexImage2D(level, w, h, rgba);
+        }
+        finally
+        {
+            if (prevAlign != 1) _gl.SetUnpackAlignment(prevAlign);
         }
     }
 
     private void UploadCompressed(int level, int w, int h, int unityFormat, byte[] data, int size)
     {
-        InternalFormat fmt = unityFormat == UnityTextureFormat.DXT1
-            ? (InternalFormat)GL_COMPRESSED_RGB_S3TC_DXT1_EXT
-            : (InternalFormat)GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
-        fixed (byte* p = data)
-        {
-            _gl.CompressedTexImage2D(TextureTarget.Texture2D, level, fmt,
-                (uint)w, (uint)h, 0, (uint)size, p);
-        }
+        uint fmt = unityFormat == UnityTextureFormat.DXT1
+            ? GL_COMPRESSED_RGB_S3TC_DXT1_EXT
+            : GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+        _gl.CompressedTexImage2D(level, w, h, fmt, data, size);
     }
 
     private void SetParameters(int mipCount, UE.TextureWrapMode wrap, UE.FilterMode filter)
@@ -248,31 +397,30 @@ internal sealed unsafe class GlTextureCache : IGlTextureCache
                 break;
         }
 
-        _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)wrapMode);
-        _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)wrapMode);
-        _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)minFilter);
-        _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)magFilter);
-        _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMaxLevel, Math.Max(0, mipCount - 1));
+        _gl.TexParameter2D(TextureParameterName.TextureWrapS, (int)wrapMode);
+        _gl.TexParameter2D(TextureParameterName.TextureWrapT, (int)wrapMode);
+        _gl.TexParameter2D(TextureParameterName.TextureMinFilter, (int)minFilter);
+        _gl.TexParameter2D(TextureParameterName.TextureMagFilter, (int)magFilter);
+        _gl.TexParameter2D(TextureParameterName.TextureMaxLevel, Math.Max(0, mipCount - 1));
     }
 
     private int BindTexture2D(uint name)
     {
-        _gl.GetInteger(GetPName.TextureBinding2D, out int prev);
-        _gl.BindTexture(TextureTarget.Texture2D, name);
+        int prev = _gl.GetBoundTexture2D();
+        _gl.BindTexture2D(name);
         return prev;
     }
 
-    private void RestoreBinding(int prev) => _gl.BindTexture(TextureTarget.Texture2D, (uint)prev);
+    private void RestoreBinding(int prev) => _gl.BindTexture2D((uint)prev);
 
     private sealed class Entry
     {
-        public Entry(uint name)
-        {
-            Name = name;
-        }
-
         public uint Name { get; set; }
         public bool Dirty { get; set; }
         public bool Failed { get; set; }
+        public int MipCount { get; set; } = 1;
+        public bool IsCompressed { get; set; }
+        public UE.TextureWrapMode LastWrap { get; set; }
+        public UE.FilterMode LastFilter { get; set; }
     }
 }

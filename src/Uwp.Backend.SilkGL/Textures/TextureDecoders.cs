@@ -83,24 +83,11 @@ internal static class TextureDecoders
     };
 
     /// <summary>
-    /// DXT1 as used by Unity's RGB DXT1 format: always the 4-colour mode (no punch-through), alpha 255.
-    /// Matches GL_COMPRESSED_RGB_S3TC_DXT1_EXT.
+    /// DXT1 as used by Unity's RGB DXT1 format (GL_COMPRESSED_RGB_S3TC_DXT1_EXT): uses the 4-colour palette
+    /// when c0 &gt; c1, and the 3-colour + black palette (index 3 = black) when c0 &lt;= c1, with alpha 255.
     /// </summary>
     public static byte[] DecodeDxt1(byte[] src, int width, int height) =>
         DecodeBlocks(src, width, height, 8, (block, outRgba, o) => DecodeColorBlock(src, block, outRgba, o, false));
-
-    /// <summary>DXT3: explicit 4-bit alpha per texel, then the colour block.</summary>
-    public static byte[] DecodeDxt3(byte[] src, int width, int height) =>
-        DecodeBlocks(src, width, height, 16, (block, outRgba, o) =>
-        {
-            DecodeColorBlock(src, block + 8, outRgba, o, true);
-            for (int i = 0; i < 16; i++)
-            {
-                int byteIndex = block + (i >> 1);
-                int nibble = (i & 1) == 0 ? (src[byteIndex] & 0x0F) : (src[byteIndex] >> 4);
-                outRgba[o + i * 4 + 3] = (byte)(nibble * 17);
-            }
-        });
 
     /// <summary>DXT5: interpolated 8-bit alpha (3-bit indices), then the colour block.</summary>
     public static byte[] DecodeDxt5(byte[] src, int width, int height) =>
@@ -186,12 +173,21 @@ internal static class TextureDecoders
         int r0 = Expand5((c0 >> 11) & 31), g0 = Expand6((c0 >> 5) & 63), b0 = Expand5(c0 & 31);
         int r1 = Expand5((c1 >> 11) & 31), g1 = Expand6((c1 >> 5) & 63), b1 = Expand5(c1 & 31);
 
-        // Palette is always 4-colour for BC1 RGB, DXT3 and DXT5 colour blocks.
         Span<int> r = stackalloc int[4], g = stackalloc int[4], b = stackalloc int[4];
         r[0] = r0; g[0] = g0; b[0] = b0;
         r[1] = r1; g[1] = g1; b[1] = b1;
-        r[2] = (2 * r0 + r1) / 3; g[2] = (2 * g0 + g1) / 3; b[2] = (2 * b0 + b1) / 3;
-        r[3] = (r0 + 2 * r1) / 3; g[3] = (g0 + 2 * g1) / 3; b[3] = (b0 + 2 * b1) / 3;
+        if (alphaFromTile || c0 > c1)
+        {
+            // DXT5 colour blocks always use the 4-colour palette; DXT1 uses it when c0 > c1.
+            r[2] = (2 * r0 + r1) / 3; g[2] = (2 * g0 + g1) / 3; b[2] = (2 * b0 + b1) / 3;
+            r[3] = (r0 + 2 * r1) / 3; g[3] = (g0 + 2 * g1) / 3; b[3] = (b0 + 2 * b1) / 3;
+        }
+        else
+        {
+            // DXT1 3-colour + black mode (GL_COMPRESSED_RGB_S3TC_DXT1_EXT when c0 <= c1): index 3 is black.
+            r[2] = (r0 + r1) / 2; g[2] = (g0 + g1) / 2; b[2] = (b0 + b1) / 2;
+            r[3] = 0; g[3] = 0; b[3] = 0;
+        }
 
         uint bits = (uint)(src[block + 4] | (src[block + 5] << 8) | (src[block + 6] << 16) | (src[block + 7] << 24));
         for (int i = 0; i < 16; i++)

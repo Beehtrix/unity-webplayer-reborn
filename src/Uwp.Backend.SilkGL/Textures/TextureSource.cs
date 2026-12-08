@@ -10,14 +10,17 @@ namespace Uwp.Backend.SilkGL.Textures;
 /// <see cref="Levels"/>[i] holds mip level i in the Unity layout for <see cref="UnityFormat"/>
 /// (uncompressed: raw texels; compressed: DXT block data). Level 0 is the base image; rows are bottom first.
 /// </summary>
-internal sealed class TextureImage
+public sealed class TextureImage
 {
     public TextureImage(int width, int height, int unityFormat, int mipCount,
         UE.TextureWrapMode wrap, UE.FilterMode filter, byte[][] levels)
     {
         if (width <= 0 || height <= 0) throw new ArgumentException("Texture size must be positive.");
         if (mipCount < 1) throw new ArgumentException("mipCount must be at least 1.");
+        if (levels is null) throw new ArgumentNullException(nameof(levels));
         if (levels.Length < 1) throw new ArgumentException("At least the base level is required.");
+        if (UnityTextureFormat.IsCompressed(unityFormat) && levels.Length < mipCount)
+            throw new ArgumentException($"Compressed texture declared {mipCount} mip levels but only {levels.Length} were provided.");
         Width = width;
         Height = height;
         UnityFormat = unityFormat;
@@ -40,7 +43,7 @@ internal sealed class TextureImage
 /// Supplies texture data to <see cref="GlTextureCache"/>. Implementations must not touch GL.
 /// Return null when the texture cannot be uploaded (the cache then binds the 1x1 white texture).
 /// </summary>
-internal interface ITextureDataSource
+public interface ITextureDataSource
 {
     TextureImage? Resolve(UE.Texture texture);
 }
@@ -54,7 +57,7 @@ internal interface ITextureDataSource
 /// built from the original file bytes (compressed DXT levels, mip chains, real format). The provider is
 /// consulted first and is a plain delegate, so no reflection is needed on the shim side.
 /// </remarks>
-internal sealed class ShimTextureDataSource : ITextureDataSource
+public sealed class ShimTextureDataSource : ITextureDataSource
 {
     public Func<UE.Texture, TextureImage?>? RawProvider { get; set; }
 

@@ -79,17 +79,34 @@ public class TextureDecoderTests
     }
 
     [Fact]
-    public void Dxt3_ExplicitFourBitAlpha()
+    public void Dxt1_ThreeColourPaletteWhenC0LessOrEqualC1()
     {
-        // Alpha nibbles: byte0 = 0x0F -> texel0 = 255, texel1 = 0; byte1 = 0x80 -> texel2 = 0, texel3 = 136.
-        byte[] block = new byte[16];
-        block[0] = 0x0F;
-        block[1] = 0x80;
-        byte[] rgba = TextureDecoders.DecodeDxt3(block, 4, 4);
-        Assert.Equal(255, Px(rgba, 0, 0, 4)[3]);
-        Assert.Equal(0, Px(rgba, 1, 0, 4)[3]);
-        Assert.Equal(0, Px(rgba, 2, 0, 4)[3]);
-        Assert.Equal(136, Px(rgba, 3, 0, 4)[3]);
+        // c0 = pure blue (0x001F), c1 = pure red (0xF800) => c0 <= c1.
+        // Palette: idx0 = blue (0,0,255); idx1 = red (255,0,0);
+        //          idx2 = (c0+c1)/2 = (127,0,127); idx3 = black (0,0,0). Alpha always 255 for RGB DXT1.
+        byte[] block = { 0x1F, 0x00, 0x00, 0xF8, 0xE4, 0x00, 0x00, 0x00 };
+        byte[] rgba = TextureDecoders.DecodeDxt1(block, 4, 4);
+
+        Assert.Equal(new byte[] { 0, 0, 255, 255 }, Px(rgba, 0, 0, 4));
+        Assert.Equal(new byte[] { 255, 0, 0, 255 }, Px(rgba, 1, 0, 4));
+        Assert.Equal(new byte[] { 127, 0, 127, 255 }, Px(rgba, 2, 0, 4));
+        Assert.Equal(new byte[] { 0, 0, 0, 255 }, Px(rgba, 3, 0, 4));
+
+        // Equal endpoints (c0 == c1 == white 0xFFFF): index 3 must still be black (0,0,0,255).
+        byte[] equalBlock = { 0xFF, 0xFF, 0xFF, 0xFF, 0xE4, 0x00, 0x00, 0x00 };
+        byte[] equalRgba = TextureDecoders.DecodeDxt1(equalBlock, 4, 4);
+        Assert.Equal(new byte[] { 255, 255, 255, 255 }, Px(equalRgba, 0, 0, 4));
+        Assert.Equal(new byte[] { 255, 255, 255, 255 }, Px(equalRgba, 2, 0, 4));
+        Assert.Equal(new byte[] { 0, 0, 0, 255 }, Px(equalRgba, 3, 0, 4));
+    }
+
+    [Fact]
+    public void TextureImage_RejectsCompressedWithFewerLevelsThanMipCount()
+    {
+        Assert.Throws<ArgumentException>(() => new TextureImage(
+            4, 4, UnityTextureFormat.DXT1, 2,
+            UE.TextureWrapMode.Clamp, UE.FilterMode.Point,
+            new[] { new byte[8] }));
     }
 
     [Fact]

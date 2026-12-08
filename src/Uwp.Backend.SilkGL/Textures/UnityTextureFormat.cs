@@ -21,7 +21,7 @@ namespace Uwp.Backend.SilkGL.Textures;
 /// <item>DXT1 / DXT5: 4x4 blocks, row-major block order, first block row = first output row.</item>
 /// </list>
 /// </remarks>
-internal static class UnityTextureFormat
+public static class UnityTextureFormat
 {
     public const int Alpha8 = 1;
     public const int ARGB4444 = 2;
