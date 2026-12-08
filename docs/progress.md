@@ -1,7 +1,7 @@
 # Progress — unity-webplayer-port
 
 - **Updated:** 2026-12-07
-- **Current stage:** M2 implemented: all 4 real bundles boot headless and run 60 frames (exit 0); shim binds 100% of game TypeRefs/MemberRefs
+- **Current stage:** M2 implemented (tracked in GitHub issues): all 4 real bundles boot headless and run 60 frames (exit 0); shim binds 100% of game TypeRefs/MemberRefs
 - **Build & tests:** `dotnet build UnityWebPlayerPort.sln --no-restore` (0 warnings, 0 errors); `dotnet test` **416/416 passing** (237 Uwp.Formats.Tests + 179 UnityEngine.Tests; real-bundle tests opt-in over `testdata/`)
 
 ---
@@ -44,7 +44,11 @@
 - [x] Implement TypeTree → CLR hydration (`PPtr<T>` binding, fields/`List<T>`/nested `[Serializable]`) and deterministic lifecycle (`Awake` → `OnEnable` → `Start` → `FixedUpdate`/`Update`/Coroutines/`LateUpdate`/`OnGUI`, `SendMessage`/`Invoke`)
 - [x] Add `uwp run-headless <bundle.unity3d> --frames 60` verification command (+ `uwp shim-check`)
 
-- [ ] Follow-ups from real runs (60 frames): angry-bots 61 game exceptions (LaserScope.Update NRE ×59, 2 Awake NREs); lego 1 (DeepThoughtRef.Awake Instantiate(null) — unresolved prefab PPtr); tropical-skiing FPSWalker.FixedUpdate NRE ×50 (CharacterController class 143 not built by loader); slender clean. Loader gaps: modern Mesh VertexData/IndexBuffer, compressed/streamed textures, built-in shaders, external 'unity default resources', unsupported classes 92/124/137/120/134/167/220/205/95
+- [x] Fix tropical-skiing `FPSWalker.FixedUpdate` NRE ×50 — loader now builds `CharacterController` (class 143) and `GUILayer` (92); 0 exceptions in 60 frames
+- [x] Fix lego `DeepThoughtRef.Awake` `Instantiate(null)` — `Resources.Load` now backed by mainData `ResourceManager` (class 147) `m_Container` path→asset table
+- [ ] Fix angry-bots game exceptions in 60-frame run (`LaserScope.Update` NRE ×59, `PlayerAnimation.Awake` / `MaterialImpactManager.Awake` NREs)
+- [ ] Fix lego exceptions exposed after prefab loading (`GUIEd_Screen.Update` NRE ×1380, `DeepThoughtBehaviour.LoadPrefabs` coroutine NRE, `FlowLoader.Initialise` NRE)
+- [ ] Loader gaps: modern Mesh `VertexData`/`IndexBuffer`, compressed/streamed textures (format 10 etc.), built-in shaders, external `unity default resources`, unsupported classes 124/137/120/134/154/167/220/205/95
 - [ ] Non-shim binding gaps (shim-check PrepareMethod): Boo delegate BeginInvoke/EndInvoke, lego `__Internal` P/Invokes, `AppDomainSetup.set_ApplicationBase`
 
 ## M3 — OpenGL Renderer & Window/Input Backend (`Silk.NET`)

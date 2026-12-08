@@ -151,6 +151,10 @@ internal static class BuiltinComponentFactory
         Component(ClassCapsuleCollider, () => new UE.CapsuleCollider(),
             ("m_IsTrigger", "isTrigger"), ("m_Material", "sharedMaterial"), ("m_Center", "center"),
             ("m_Radius", "radius"), ("m_Height", "height"));
+        Component(143, () => new UE.CharacterController(),
+            ("m_Height", "height"), ("m_Radius", "radius"), ("m_SlopeLimit", "slopeLimit"),
+            ("m_StepOffset", "stepOffset"), ("m_Center", "center"));
+        Component(92, () => new UE.GUILayer());
         Component(81, () => new UE.AudioListener());
         Component(82, () => new UE.AudioSource(),
             ("m_audioClip", "clip"), ("m_Volume", "volume"), ("m_Pitch", "pitch"),

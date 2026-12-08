@@ -248,6 +248,88 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
         {
             UE.Input.LoadAxes(globals.InputAxes);
         }
+
+        InstallResourcesHooks();
+    }
+
+    private const int ClassResourceManager = 147;
+
+    /// <summary>
+    /// Backs <c>Resources.Load/LoadAll</c> with the ResourceManager container in mainData: a map of lower-case
+    /// asset path (no extension) to a PPtr (Unity 3.x) or an AssetInfo { preloadIndex, preloadSize, asset } (4.x).
+    /// </summary>
+    private void InstallResourcesHooks()
+    {
+        var table = new List<(string Path, SerializedFile File, PPtr Ptr)>();
+        foreach (SerializedFile file in _files)
+        {
+            foreach (ObjectInfo info in file.Objects)
+            {
+                if (info.ClassId != ClassResourceManager || file.ReadObject(info) is not TypeTreeObject rm
+                    || !rm.TryGetValue("m_Container", out object? container) || container is not System.Collections.IEnumerable entries)
+                {
+                    continue;
+                }
+
+                foreach (object? entry in entries)
+                {
+                    object? key = null, value = null;
+                    if (entry is KeyValuePair<object?, object?> kv) { key = kv.Key; value = kv.Value; }
+                    else if (entry is TypeTreeObject pair) { pair.TryGetValue("first", out key); pair.TryGetValue("second", out value); }
+
+                    if (key is not string path || value is not TypeTreeObject v)
+                    {
+                        continue;
+                    }
+
+                    object? ptrData = v.ContainsKey("m_PathID") ? v : (v.TryGetValue("asset", out object? a) ? a : null);
+                    PPtr ptr = TypeTreeDeserializer.ToPPtr(ptrData);
+                    if (!ptr.IsNull)
+                    {
+                        table.Add((path.ToLowerInvariant(), file, ptr));
+                    }
+                }
+            }
+        }
+
+        if (table.Count == 0)
+        {
+            return;
+        }
+
+        UE.Object? Load(string path, Type type)
+        {
+            string key = path.Replace('\\', '/').ToLowerInvariant();
+            foreach (var e in table)
+            {
+                if (e.Path == key && Resolve(e.File, e.Ptr) is { } obj && type.IsInstanceOfType(obj))
+                {
+                    return obj;
+                }
+            }
+
+            return null;
+        }
+
+        UE.Object[] LoadAll(string path, Type type)
+        {
+            string prefix = path.Replace('\\', '/').ToLowerInvariant().TrimEnd('/');
+            var result = new List<UE.Object>();
+            foreach (var e in table)
+            {
+                if ((prefix.Length == 0 || e.Path == prefix || e.Path.StartsWith(prefix + "/", StringComparison.Ordinal))
+                    && Resolve(e.File, e.Ptr) is { } obj && type.IsInstanceOfType(obj))
+                {
+                    result.Add(obj);
+                }
+            }
+
+            return result.ToArray();
+        }
+
+        UE.Resources.LoadHook = Load;
+        UE.Resources.LoadAllHook = LoadAll;
+        _log?.Invoke($"Resources: {table.Count} container entries indexed");
     }
 
     // ---- materialization -------------------------------------------------------------------------------------
