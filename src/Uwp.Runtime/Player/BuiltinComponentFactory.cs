@@ -221,7 +221,7 @@ internal static class BuiltinComponentFactory
         Component(ClassBehaviour, () => new UE.Behaviour());
         Component(ClassAnimator, () => new UE.Animator(),
             ("m_Controller", "runtimeAnimatorController"), ("m_ApplyRootMotion", "applyRootMotion"));
-        Component(FA.ClassId.MeshFilter, () => new UE.MeshFilter(), ("m_Mesh", "mesh"));
+        Component(FA.ClassId.MeshFilter, () => new UE.MeshFilter(), ("m_Mesh", "sharedMesh"));
         Component(54, () => new UE.Rigidbody(),
             ("m_Mass", "mass"), ("m_Drag", "drag"), ("m_AngularDrag", "angularDrag"),
             ("m_UseGravity", "useGravity"), ("m_IsKinematic", "isKinematic"));

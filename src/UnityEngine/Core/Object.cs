@@ -76,6 +76,10 @@ namespace UnityEngine
         {
             Object c = (Object)MemberwiseClone();
             c.m_IsDestroyed = false;
+            if (c is GameObject || c is Component)
+            {
+                c.m_IsAsset = false; // cloned prefab GameObjects and Components become live scene objects
+            }
             c.m_InstanceID = ObjectRegistry.Register(c);
             return c;
         }

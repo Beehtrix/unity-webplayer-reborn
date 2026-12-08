@@ -385,6 +385,11 @@ namespace UnityEngine
             }
             set { _instance = value; }
         }
+
+        internal Mesh EffectiveMesh
+        {
+            get { return _instance ?? _shared; }
+        }
     }
 
     public partial class Renderer : Component
@@ -485,7 +490,7 @@ namespace UnityEngine
         internal override Mesh BoundsMesh()
         {
             MeshFilter filter = GetComponent<MeshFilter>();
-            return filter == null ? null : filter.sharedMesh;
+            return filter == null ? null : filter.EffectiveMesh;
         }
     }
 
