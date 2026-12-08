@@ -290,6 +290,35 @@ namespace UnityEngine
             lock (_sync) { _source = source ?? new NullInputSource(); }
         }
 
+        /// <summary>
+        /// Runtime hook: clears cached held/edge key state, mouse/scroll deltas, input string, and axis values
+        /// (e.g. when a host detaches its input source so the next run does not observe stale held keys).
+        /// </summary>
+        internal static void ClearState()
+        {
+            lock (_sync)
+            {
+                Array.Clear(_held, 0, _held.Length);
+                Array.Clear(_down, 0, _down.Length);
+                Array.Clear(_up, 0, _up.Length);
+                _anyKey = false;
+                _anyKeyDown = false;
+                _inputString = string.Empty;
+                _touches = new Touch[0];
+                _acceleration = default(Vector3);
+                _mouseX = 0f;
+                _mouseY = 0f;
+                _mouseDeltaX = 0f;
+                _mouseDeltaY = 0f;
+                _scroll = 0f;
+                foreach (AxisState a in _axes.Values)
+                {
+                    a.Raw = 0f;
+                    a.Smooth = 0f;
+                }
+            }
+        }
+
         /// <summary>Runtime hook: replace the virtual axes with the game's InputManager definitions.</summary>
         internal static void LoadAxes(IEnumerable<InputAxisDefinition> definitions)
         {
@@ -422,7 +451,8 @@ namespace UnityEngine
             {
                 case InputAxisType.MouseMovement:
                     {
-                        float delta = d.axis == 2 ? _mouseDeltaY : d.axis == 3 ? _scroll : _mouseDeltaX;
+                        // IInputSource reports top-left-origin deltas (Y+ = down); Unity's Mouse Y axis is Y+ = up.
+                        float delta = d.axis == 2 ? -_mouseDeltaY : d.axis == 3 ? _scroll : _mouseDeltaX;
                         if (d.invert) delta = -delta;
                         raw = delta;
                         smooth = delta * d.sensitivity;

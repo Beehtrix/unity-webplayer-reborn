@@ -1,0 +1,216 @@
+#nullable enable
+
+using System;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using Uwp.Backend.SilkGL.Window;
+using Uwp.Formats.Bundle;
+using Uwp.Runtime.Hosting;
+using Uwp.Runtime.Player;
+
+namespace Uwp.Cli;
+
+/// <summary>
+/// Implements <c>uwp play &lt;bundle.unity3d&gt; [--level N] [--width W] [--height H] [--fps N] [--frames N] [--verbose]</c>:
+/// opens a window (OpenGL 3.3 core) and runs the level at a fixed 60 Hz until the window closes or the game quits.
+/// <para>
+/// Security note: managed game assemblies from the bundle execute in-process with the caller's privileges
+/// (<see cref="GameAssemblyLoadContext"/> provides assembly isolation, not an OS sandbox). Only run trusted bundles.
+/// </para>
+/// </summary>
+public static class PlayCommand
+{
+    public const string Usage = "uwp play <bundle.unity3d> [--level N] [--width W] [--height H] [--fps N] [--frames N] [--verbose]";
+
+    public static int Run(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        ArgumentNullException.ThrowIfNull(stdout);
+        ArgumentNullException.ThrowIfNull(stderr);
+
+        if (!PlayerArgs.TryParse(args, Usage, allowOutput: false, out PlayerArgs parsed, stderr))
+        {
+            return 1;
+        }
+
+        return Execute(parsed, stdout, stderr, offscreen: false, out _);
+    }
+
+    /// <summary>Shared by <c>play</c> and <c>screenshot</c>.</summary>
+    internal static int Execute(PlayerArgs a, TextWriter stdout, TextWriter stderr, bool offscreen, out GlRunResult? runResult)
+    {
+        runResult = null;
+        if (!File.Exists(a.BundlePath))
+        {
+            stderr.WriteLine($"Error: bundle not found: {a.BundlePath}");
+            return 1;
+        }
+
+        using OpenedBundle opened = OpenedBundle.Open(a.BundlePath, a.Verbose ? m => stderr.WriteLine($"[loader] {m}") : null);
+
+        var loop = new PlayerLoop(new PlayerOptions
+        {
+            ScreenWidth = a.Width,
+            ScreenHeight = a.Height,
+            FrameDeltaSeconds = 1f / a.Fps,
+            Echo = a.Verbose ? line => stdout.WriteLine($"  {line}") : null,
+        });
+
+        var host = new GlWindowHost(loop, new GlWindowOptions
+        {
+            Width = a.Width,
+            Height = a.Height,
+            Title = $"{Path.GetFileName(a.BundlePath)} - Unity Web Player",
+            Offscreen = offscreen,
+            TargetFps = a.Fps,
+            Frames = a.Frames,
+            ScreenshotPath = a.Output,
+        });
+
+        GlRunResult result;
+        try
+        {
+            result = host.Run(opened.Loader, a.Level);
+        }
+        catch (PlayerBootException ex)
+        {
+            stderr.WriteLine($"Error: boot failed: {ex.Message}");
+            return 1;
+        }
+        catch (GlHostException ex)
+        {
+            stderr.WriteLine($"Error: {ex.Message}");
+            return 1;
+        }
+
+        runResult = result;
+        if (!offscreen)
+        {
+            stdout.WriteLine($"Played {result.FramesRun} frame(s)" + (result.QuitRequested ? " (game quit)" : string.Empty));
+        }
+
+        return 0;
+    }
+}
+
+/// <summary>Opens a bundle and builds the scene loader exactly as <c>run-headless</c> does.</summary>
+internal sealed class OpenedBundle : IDisposable
+{
+    private bool _disposed;
+
+    private OpenedBundle(BundleFile bundle, GameAssemblyLoadContext alc, SceneLoader loader)
+    {
+        Bundle = bundle;
+        Alc = alc;
+        Loader = loader;
+    }
+
+    public BundleFile Bundle { get; }
+    public GameAssemblyLoadContext Alc { get; }
+    public SceneLoader Loader { get; }
+
+    public static OpenedBundle Open(string path, Action<string>? log)
+    {
+        BundleFile bundle = BundleReader.Open(path);
+        GameAssemblyLoadContext? alc = null;
+        try
+        {
+            // Denied entries (UnityEngine*, mscorlib, System*) are never read from the bundle.
+            var entries = bundle.Entries
+                .Select(e => (Name: e.Path, Data: GameAssemblyLoadContext.IsDeniedEntryPath(e.Path)
+                    ? Array.Empty<byte>()
+                    : e.ReadAllBytes()))
+                .ToList();
+
+            alc = new GameAssemblyLoadContext(entries);
+            var loader = new SceneLoader(bundle, alc, new MonoBehaviourHydrator(), log);
+            return new OpenedBundle(bundle, alc, loader);
+        }
+        catch
+        {
+            alc?.Unload();
+            bundle.Dispose();
+            throw;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        Bundle.Dispose();
+        Alc.Unload();
+    }
+}
+
+/// <summary>Option parsing shared by <c>play</c> and <c>screenshot</c>.</summary>
+internal sealed class PlayerArgs
+{
+    public string BundlePath { get; set; } = string.Empty;
+    public int Level { get; set; }
+    public int Width { get; set; } = 960;
+    public int Height { get; set; } = 600;
+    public int Fps { get; set; } = 60;
+    public int? Frames { get; set; }
+    public string? Output { get; set; }
+    public bool Verbose { get; set; }
+
+    public static bool TryParse(string[] args, string usage, bool allowOutput, out PlayerArgs parsed, TextWriter stderr)
+    {
+        parsed = new PlayerArgs();
+        string? bundle = null;
+
+        bool Fail(string message)
+        {
+            stderr.WriteLine($"Error: {message}");
+            stderr.WriteLine($"Usage: {usage}");
+            return false;
+        }
+
+        for (int i = 1; i < args.Length; i++)
+        {
+            string arg = args[i];
+            switch (arg)
+            {
+                case "--verbose":
+                    parsed.Verbose = true;
+                    break;
+                case "--level" or "--width" or "--height" or "--fps" or "--frames" or "-o" or "--output":
+                    if (arg is "-o" or "--output" && !allowOutput)
+                        return Fail($"unknown option '{arg}'.");
+                    if (i + 1 >= args.Length)
+                        return Fail($"{arg} needs a value.");
+                    string value = args[++i];
+                    if (arg is "-o" or "--output")
+                    {
+                        parsed.Output = value;
+                        break;
+                    }
+
+                    if (!int.TryParse(value, out int n))
+                        return Fail($"{arg} needs an integer value.");
+                    switch (arg)
+                    {
+                        case "--level" when n >= 0: parsed.Level = n; break;
+                        case "--width" when n > 0 && n <= GlWindowHost.MaxDimension: parsed.Width = n; break;
+                        case "--height" when n > 0 && n <= GlWindowHost.MaxDimension: parsed.Height = n; break;
+                        case "--fps" when n > 0 && n <= 240: parsed.Fps = n; break;
+                        case "--frames" when n >= 0: parsed.Frames = n; break;
+                        default: return Fail($"{arg} value {n} is out of range.");
+                    }
+
+                    break;
+                default:
+                    if (arg.StartsWith('-')) return Fail($"unknown option '{arg}'.");
+                    if (bundle is not null) return Fail($"unexpected argument '{arg}'.");
+                    bundle = arg;
+                    break;
+            }
+        }
+
+        if (bundle is null) return Fail("a <bundle.unity3d> argument is required.");
+        parsed.BundlePath = bundle;
+        return true;
+    }
+}

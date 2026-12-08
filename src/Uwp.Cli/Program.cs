@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using Uwp.Backend.SilkGL.Window;
 using Uwp.Formats.Bundle;
 
 namespace Uwp.Cli;
@@ -53,6 +54,8 @@ public static class CliApp
                 "dump-scene" => DumpSceneCommand.Run(args, stdout, stderr),
                 "shim-check" => ShimCheckCommand.Run(args, stdout, stderr),
                 "run-headless" => RunHeadlessCommand.Run(args, stdout, stderr),
+                "play" => PlayCommand.Run(args, stdout, stderr),
+                "screenshot" => ScreenshotCommand.Run(args, stdout, stderr),
                 _ => RunUnknownCommand(command, stderr),
             };
         }
@@ -70,7 +73,8 @@ public static class CliApp
             or InvalidDataException
             or NotSupportedException
             or UnauthorizedAccessException
-            or ArgumentException;
+            or ArgumentException
+            or GlHostException;
 
     private static void WriteUsage(TextWriter writer)
     {
@@ -84,6 +88,8 @@ public static class CliApp
         writer.WriteLine("  uwp dump-scene <bundle.unity3d> [--json] [--file <entryName>]");
         writer.WriteLine("  uwp shim-check <bundle.unity3d> [--json]");
         writer.WriteLine("  uwp run-headless <bundle.unity3d> [--frames N] [--level N] [--json] [--verbose]");
+        writer.WriteLine("  uwp play <bundle.unity3d> [--level N] [--width W] [--height H] [--fps N] [--frames N] [--verbose]");
+        writer.WriteLine("  uwp screenshot <bundle.unity3d> [--frames N] [-o out.png] [--level N] [--width W] [--height H] [--fps N] [--verbose]");
         writer.WriteLine("  uwp --help, -h");
         writer.WriteLine();
         writer.WriteLine("Commands:");
