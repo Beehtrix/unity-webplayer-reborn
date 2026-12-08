@@ -10,8 +10,13 @@
 
 ## StbTrueTypeSharp
 
-- NuGet package `StbTrueTypeSharp` 1.26.13 (port of stb_truetype, public domain / MIT), used to bake glyph atlases.
+- NuGet package `StbTrueTypeSharp` 1.26.13 (https://github.com/StbSharp/StbTrueTypeSharp; license: `Unlicense OR MIT`), used to bake glyph atlases.
 
 ## Silk.NET
 
 - NuGet packages `Silk.NET.OpenGL`, `Silk.NET.Windowing`, `Silk.NET.Input` 2.23.0 (MIT), used for the GL context and bindings.
+
+## Project-generated fallback assets
+
+- Files: `src/Uwp.Backend.SilkGL/Assets/Textures/gui_box.png`, `missing_texture.png`
+- License: Covered under the repository license (`LICENSE`, GNU AGPL-3.0).

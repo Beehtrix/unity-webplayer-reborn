@@ -25,6 +25,8 @@ namespace UnityEngine
         /// <summary>Current window/area offset (absolute). Controls add it to their rectangles.</summary>
         internal static Vector2 Offset = new Vector2(0f, 0f);
         internal static readonly Stack<Vector2> OffsetStack = new Stack<Vector2>();
+        internal static Rect? Clip;
+        internal static readonly Stack<Rect?> ClipStack = new Stack<Rect?>();
 
         internal static int ControlCounter;
         internal static int HotControl;
@@ -36,6 +38,9 @@ namespace UnityEngine
         {
             OffsetStack.Clear();
             Offset = new Vector2(0f, 0f);
+            ClipStack.Clear();
+            Clip = null;
+            RenderHooks.Gui.SetClip(null);
             ControlCounter = 0;
         }
 
@@ -48,12 +53,30 @@ namespace UnityEngine
         internal static void PushOffset(Rect rect)
         {
             OffsetStack.Push(Offset);
-            Offset = new Vector2(Offset.x + rect.x, Offset.y + rect.y);
+            ClipStack.Push(Clip);
+            Rect abs = new Rect(Offset.x + rect.x, Offset.y + rect.y, rect.width, rect.height);
+            Offset = new Vector2(abs.x, abs.y);
+            Clip = Clip.HasValue ? Intersect(Clip.Value, abs) : abs;
+            RenderHooks.Gui.SetClip(Clip);
         }
 
         internal static void PopOffset()
         {
             if (OffsetStack.Count > 0) Offset = OffsetStack.Pop();
+            if (ClipStack.Count > 0)
+            {
+                Clip = ClipStack.Pop();
+                RenderHooks.Gui.SetClip(Clip);
+            }
+        }
+
+        private static Rect Intersect(Rect a, Rect b)
+        {
+            float x0 = Math.Max(a.x, b.x);
+            float y0 = Math.Max(a.y, b.y);
+            float x1 = Math.Min(a.x + a.width, b.x + b.width);
+            float y1 = Math.Min(a.y + a.height, b.y + b.height);
+            return new Rect(x0, y0, Math.Max(0f, x1 - x0), Math.Max(0f, y1 - y0));
         }
 
         internal static Color Multiply(Color a, Color b)

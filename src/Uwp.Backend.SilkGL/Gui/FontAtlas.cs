@@ -38,9 +38,12 @@ namespace Uwp.Backend.SilkGL.Gui
 
         private readonly GlyphMetrics[] _glyphs;
         private readonly byte[] _alpha;
+        private readonly stbtt_fontinfo _fontInfo;
+        private readonly float _scale;
 
         private FontAtlas(int pixelSize, bool bold, int width, int height, byte[] alpha,
-                          float ascent, float descent, float lineGap, GlyphMetrics[] glyphs)
+                          float ascent, float descent, float lineGap, GlyphMetrics[] glyphs,
+                          stbtt_fontinfo fontInfo, float scale)
         {
             PixelSize = pixelSize;
             Bold = bold;
@@ -51,6 +54,8 @@ namespace Uwp.Backend.SilkGL.Gui
             Descent = descent;
             LineGap = lineGap;
             _glyphs = glyphs;
+            _fontInfo = fontInfo;
+            _scale = scale;
         }
 
         /// <summary>Requested em size in pixels.</summary>
@@ -84,6 +89,14 @@ namespace Uwp.Backend.SilkGL.Gui
         }
 
         public float Advance(int codepoint) => Glyph(codepoint).Advance;
+
+        /// <summary>Pair-kerning adjustment in pixels between two adjacent codepoints.</summary>
+        public float Kerning(int leftCodepoint, int rightCodepoint)
+        {
+            if (leftCodepoint < FirstChar || leftCodepoint > LastChar) leftCodepoint = '?';
+            if (rightCodepoint < FirstChar || rightCodepoint > LastChar) rightCodepoint = '?';
+            return StbTrueType.stbtt_GetCodepointKernAdvance(_fontInfo, leftCodepoint, rightCodepoint) * _scale;
+        }
 
         /// <summary>RGBA8 image: white RGB, alpha = glyph coverage. Upload as-is.</summary>
         public byte[] CreateRgba()
@@ -136,7 +149,8 @@ namespace Uwp.Backend.SilkGL.Gui
                 }
 
                 return new FontAtlas(pixelSize, bold, dim, dim, pixels,
-                                     ascent * scale, descent * scale, lineGap * scale, glyphs);
+                                     ascent * scale, descent * scale, lineGap * scale, glyphs,
+                                     info, scale);
             }
 
             throw new InvalidOperationException(

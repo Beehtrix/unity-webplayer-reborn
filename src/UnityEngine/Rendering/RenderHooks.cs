@@ -20,6 +20,9 @@ namespace UnityEngine
 
         /// <summary>Text size in pixels (x = width, y = height). Must not be negative.</summary>
         Vector2 MeasureText(string text, Font font, int fontSize, FontStyle fontStyle);
+
+        /// <summary>Sets the active clip rectangle (window-absolute, top-left origin). Null clears clipping.</summary>
+        void SetClip(Rect? clip);
     }
 
     /// <summary>Scene rendering, texture upload, blits, immediate-mode GL and gizmo lines.</summary>
@@ -78,6 +81,7 @@ namespace UnityEngine
         {
             return FixedAdvanceFontMetrics.Measure(text, fontSize);
         }
+        public void SetClip(Rect? clip) { }
     }
 
     internal sealed class NullRenderBackend : IRenderBackend

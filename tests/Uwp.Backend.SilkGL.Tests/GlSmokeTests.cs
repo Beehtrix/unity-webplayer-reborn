@@ -10,10 +10,11 @@ using UnityEngine;
 using Xunit;
 using GL = Silk.NET.OpenGL.GL;
 using Texture = UnityEngine.Texture;
+using UnityPrimitiveType = UnityEngine.PrimitiveType;
 
 namespace Uwp.Backend.SilkGL.Tests
 {
-    /// <summary>Offscreen GL checks. Each test returns early (reported as passed, with a note) when no GL 3.3 context can be created, e.g. headless CI.</summary>
+    /// <summary>Offscreen GL checks. Skipped via Xunit.SkippableFact when UWP_GL_SMOKE!=1 or no GL 3.3 context exists.</summary>
     public class GlSmokeTests
     {
         private const int Size = 64;
@@ -70,24 +71,14 @@ namespace Uwp.Backend.SilkGL.Tests
             }
         }
 
-        [Fact]
+        [SkippableFact]
         public void FillTextAndFramePassRenderOffscreen()
         {
-            // Opt-in: a first attempt (window created on the xunit worker thread) took the test host down
-            // after ~7 minutes. Run with UWP_GL_SMOKE=1 on a machine with a display; the window
-            // host agent's offscreen mode should replace this once it lands.
-            if (Environment.GetEnvironmentVariable("UWP_GL_SMOKE") != "1")
-            {
-                Console.WriteLine("GL smoke test skipped: set UWP_GL_SMOKE=1 to run it.");
-                return;
-            }
+            Skip.If(Environment.GetEnvironmentVariable("UWP_GL_SMOKE") != "1",
+                    "Set UWP_GL_SMOKE=1 to run offscreen GL smoke tests.");
 
             IWindow window = TryCreateWindow(out string reason);
-            if (window == null)
-            {
-                Console.WriteLine("GL smoke test skipped: no GL context (" + reason + ")");
-                return;
-            }
+            Skip.If(window == null, "No GL 3.3 context available: " + reason);
 
             try
             {
@@ -96,43 +87,60 @@ namespace Uwp.Backend.SilkGL.Tests
 
                 uint fbo = gl.GenFramebuffer();
                 uint color = gl.GenTexture();
-                gl.BindTexture(TextureTarget.Texture2D, color);
-                unsafe
+                try
                 {
-                    gl.TexImage2D(TextureTarget.Texture2D, 0, InternalFormat.Rgba8, Size, Size, 0,
-                                  PixelFormat.Rgba, PixelType.UnsignedByte, null);
+                    gl.BindTexture(TextureTarget.Texture2D, color);
+                    unsafe
+                    {
+                        gl.TexImage2D(TextureTarget.Texture2D, 0, InternalFormat.Rgba8, Size, Size, 0,
+                                      PixelFormat.Rgba, PixelType.UnsignedByte, null);
+                    }
+                    gl.BindFramebuffer(FramebufferTarget.Framebuffer, fbo);
+                    gl.FramebufferTexture2D(FramebufferTarget.Framebuffer, FramebufferAttachment.ColorAttachment0,
+                                            TextureTarget.Texture2D, color, 0);
+                    Assert.Equal(GLEnum.FramebufferComplete, gl.CheckFramebufferStatus(FramebufferTarget.Framebuffer));
+
+                    gl.Viewport(0, 0, Size, Size);
+                    gl.ClearColor(0f, 0f, 0f, 1f);
+                    gl.Clear(ClearBufferMask.ColorBufferBit);
+
+                    Screen.SetSize(Size, Size);
+                    var ctx = new GlContext(gl, new WhiteOnlyTextures(gl))
+                    {
+                        FramebufferWidth = Size,
+                        FramebufferHeight = Size
+                    };
+
+                    var dummyTex = new Texture2D(1, 1);
+                    using (var pass = new GuiFramePass(() =>
+                    {
+                        GUI.color = new Color(1f, 0f, 0f, 1f);
+                        GUI.DrawTexture(new Rect(0f, 0f, 10f, 10f), dummyTex);
+                        GUI.color = Color.white;
+                        var style = new GUIStyle { fontSize = 12 };
+                        style.normal.textColor = new Color(0f, 1f, 0f, 1f);
+                        GUI.Label(new Rect(20f, 20f, 40f, 20f), "Hi", style);
+                    }, clearCameras: false))
+                    {
+                        pass.Draw(ctx);
+                    }
+
+                    byte[] top = ReadPixel(gl, 2, 2);      // top-left logical (2, 2)
+                    byte[] bg = ReadPixel(gl, 60, 60);     // untouched corner
+                    Assert.Equal(255, top[0]);
+                    Assert.Equal(0, top[1]);
+                    Assert.Equal(0, bg[0]);
+                    Assert.Equal(0, bg[1]);
+
+                    int greenGlyphTexels = CountGreenTexels(gl, 20, 20, 40, 20);
+                    Assert.True(greenGlyphTexels > 0, "text quads did not reach the framebuffer");
                 }
-                gl.BindFramebuffer(FramebufferTarget.Framebuffer, fbo);
-                gl.FramebufferTexture2D(FramebufferTarget.Framebuffer, FramebufferAttachment.ColorAttachment0,
-                                        TextureTarget.Texture2D, color, 0);
-                Assert.Equal(GLEnum.FramebufferComplete, gl.CheckFramebufferStatus(FramebufferTarget.Framebuffer));
-
-                gl.Viewport(0, 0, Size, Size);
-                gl.ClearColor(0f, 0f, 0f, 1f);
-                gl.Clear(ClearBufferMask.ColorBufferBit);
-
-                using (var backend = new GlGuiBackend(gl, new WhiteOnlyTextures(gl)))
+                finally
                 {
-                    backend.BeginFrame(Size, Size, Size, Size);
-                    backend.FillRect(new Rect(0f, 0f, 10f, 10f), new Color(1f, 0f, 0f, 1f), null);
-                    backend.DrawText(new Rect(20f, 20f, 40f, 20f), "Hi", null, 12, FontStyle.Normal,
-                                     TextAnchor.UpperLeft, new Color(0f, 1f, 0f, 1f), false);
-                    backend.EndFrame();
+                    gl.BindFramebuffer(FramebufferTarget.Framebuffer, 0);
+                    gl.DeleteFramebuffer(fbo);
+                    gl.DeleteTexture(color);
                 }
-
-                byte[] top = ReadPixel(gl, 2, 2);      // top-left logical (2, 2)
-                byte[] bg = ReadPixel(gl, 60, 60);     // untouched corner
-                Assert.Equal(255, top[0]);
-                Assert.Equal(0, top[1]);
-                Assert.Equal(0, bg[0]);
-                Assert.Equal(0, bg[1]);
-
-                int greenGlyphTexels = CountGreenTexels(gl, 20, 20, 40, 20);
-                Assert.True(greenGlyphTexels > 0, "text quads did not reach the framebuffer");
-
-                gl.BindFramebuffer(FramebufferTarget.Framebuffer, 0);
-                gl.DeleteFramebuffer(fbo);
-                gl.DeleteTexture(color);
             }
             finally
             {
@@ -150,6 +158,40 @@ namespace Uwp.Backend.SilkGL.Tests
             Texture2D missing = DefaultAssets.CreateMissingTexture();
             Assert.Equal(8, missing.width);
             Assert.Equal(8, missing.height);
+        }
+
+        [Theory]
+        [InlineData(UnityPrimitiveType.Cube)]
+        [InlineData(UnityPrimitiveType.Quad)]
+        [InlineData(UnityPrimitiveType.Plane)]
+        [InlineData(UnityPrimitiveType.Sphere)]
+        [InlineData(UnityPrimitiveType.Cylinder)]
+        [InlineData(UnityPrimitiveType.Capsule)]
+        public void DefaultPrimitivesHaveValidGeometry(UnityPrimitiveType type)
+        {
+            Mesh mesh = DefaultAssets.CreatePrimitiveMesh(type);
+            Assert.True(mesh.vertexCount > 0);
+            Assert.Equal(mesh.vertexCount, mesh.normals.Length);
+            Assert.Equal(mesh.vertexCount, mesh.uv.Length);
+            Assert.True(mesh.triangles.Length > 0);
+            Assert.Equal(0, mesh.triangles.Length % 3);
+            foreach (int idx in mesh.triangles)
+            {
+                Assert.InRange(idx, 0, mesh.vertexCount - 1);
+            }
+
+            GameObject go = GameObject.CreatePrimitive(type);
+            try
+            {
+                MeshFilter mf = go.GetComponent<MeshFilter>();
+                Assert.NotNull(mf);
+                Assert.NotNull(mf.sharedMesh);
+                Assert.Equal(mesh.vertexCount, mf.sharedMesh.vertexCount);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(go);
+            }
         }
 
         private static unsafe byte[] ReadPixel(GL gl, int x, int topDownY)

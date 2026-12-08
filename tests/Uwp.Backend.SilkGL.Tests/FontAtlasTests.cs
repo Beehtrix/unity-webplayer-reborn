@@ -97,5 +97,27 @@ namespace Uwp.Backend.SilkGL.Tests
             Assert.Same(cache.Get(FontStyle.Normal, 0), cache.Get(FontStyle.Normal, FontAtlasCache.DefaultPixelSize));
             Assert.Equal(3, cache.Count);
         }
+
+        [Fact]
+        public void CacheEvictsLeastRecentlyUsedAndCapsSize()
+        {
+            Assert.Equal(FontAtlasCache.MaxPixelSize, FontAtlasCache.NormalizeSize(9999));
+
+            var evicted = new System.Collections.Generic.List<(bool Bold, int Size)>();
+            var cache = new FontAtlasCache(DefaultAssets.RegularFontBytes, DefaultAssets.BoldFontBytes,
+                                           maxEntries: 2, onEvict: key => evicted.Add(key));
+
+            FontAtlas a12 = cache.Get(false, 12);
+            FontAtlas a16 = cache.Get(false, 16);
+            // Touch 12 so 16 becomes least recently used.
+            Assert.Same(a12, cache.Get(false, 12));
+
+            FontAtlas a20 = cache.Get(false, 20);
+            Assert.Equal(2, cache.Count);
+            Assert.Single(evicted);
+            Assert.Equal((false, 16), evicted[0]);
+            Assert.NotNull(a16);
+            Assert.NotNull(a20);
+        }
     }
 }

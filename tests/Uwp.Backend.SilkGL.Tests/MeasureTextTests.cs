@@ -59,9 +59,17 @@ namespace Uwp.Backend.SilkGL.Tests
         [Fact]
         public void NegativeAndZeroSizesAreNeverNegative()
         {
-            FontAtlas a = Atlas();
-            var (w, h) = GuiTextLayout.Measure(a, "x");
-            Assert.True(w >= 0f && h >= 0f);
+            Assert.Equal(FontAtlasCache.DefaultPixelSize, FontAtlasCache.NormalizeSize(0));
+            Assert.Equal(FontAtlasCache.DefaultPixelSize, FontAtlasCache.NormalizeSize(-10));
+
+            var cache = new FontAtlasCache(DefaultAssets.RegularFontBytes, DefaultAssets.BoldFontBytes);
+            FontAtlas zeroAtlas = cache.Get(FontStyle.Normal, 0);
+            FontAtlas negAtlas = cache.Get(FontStyle.Normal, -5);
+            Assert.Equal(FontAtlasCache.DefaultPixelSize, zeroAtlas.PixelSize);
+            Assert.Same(zeroAtlas, negAtlas);
+
+            var (w, h) = GuiTextLayout.Measure(negAtlas, "x");
+            Assert.True(w > 0f && h > 0f);
         }
 
         [Fact]
@@ -106,6 +114,54 @@ namespace Uwp.Backend.SilkGL.Tests
             Assert.Equal(1f, GuiTextLayout.HorizontalFactor(TextAnchor.LowerRight));
             Assert.Equal(0.5f, GuiTextLayout.VerticalFactor(TextAnchor.MiddleLeft));
             Assert.Equal(1f, GuiTextLayout.VerticalFactor(TextAnchor.LowerCenter));
+        }
+
+        [Fact]
+        public void LineSpacingAndTabSizeAffectLayout()
+        {
+            FontAtlas a = Atlas(16);
+            var normal = GuiTextLayout.Measure(a, "a\nb", lineSpacing: 1f);
+            var wide = GuiTextLayout.Measure(a, "a\nb", lineSpacing: 2f);
+            Assert.Equal(normal.Height * 2f, wide.Height, 3);
+
+            var tab4 = GuiTextLayout.Measure(a, "a\tb", tabSize: 4f);
+            var tab8 = GuiTextLayout.Measure(a, "a\tb", tabSize: 8f);
+            Assert.Equal(4f * a.Advance(' '), tab8.Width - tab4.Width, 3);
+        }
+
+        [Fact]
+        public void KerningAdjustsPairWidthAndGlyphPositions()
+        {
+            FontAtlas a = Atlas(32);
+            float kern = a.Kerning('A', 'V');
+            float sumAdvances = a.Advance('A') + a.Advance('V');
+            float measured = GuiTextLayout.LineWidth(a, "AV");
+            Assert.Equal(sumAdvances + kern, measured, 3);
+
+            TextLayoutResult layout = GuiTextLayout.Layout(a, "AV", 0f, 0f);
+            Assert.Equal(2, layout.Glyphs.Count);
+            Assert.Equal(a.Advance('A') + kern, layout.Glyphs[1].X, 3);
+        }
+
+        [Fact]
+        public void WrappingHandlesLeadingSpaceWithoutLooping()
+        {
+            FontAtlas a = Atlas(16);
+            TextLayoutResult r = GuiTextLayout.Layout(a, " superlongword", 30f, 0f);
+            Assert.True(r.Glyphs.Count > 0);
+            Assert.True(r.Height > a.LineHeight);
+        }
+
+        [Fact]
+        public void RichTextParsesSupportedTagsAndPreservesUnknown()
+        {
+            var spans = GuiRichText.Parse("hi <b>bold</b> <color=#FF0000>red</color> <size=24>big</size> <unknown>",
+                                          FontStyle.Normal, Color.white, 12);
+            Assert.Equal("hi bold red big <unknown>", GuiRichText.StripTags("hi <b>bold</b> <color=#FF0000>red</color> <size=24>big</size> <unknown>"));
+            Assert.Contains(spans, s => s.Text == "bold" && s.Style == FontStyle.Bold);
+            Assert.Contains(spans, s => s.Text == "red" && s.Color.r > 0.99f && s.Color.g < 0.01f);
+            Assert.Contains(spans, s => s.Text == "big" && s.FontSize == 24);
+            Assert.Contains(spans, s => s.Text.Contains("<unknown>"));
         }
     }
 }
