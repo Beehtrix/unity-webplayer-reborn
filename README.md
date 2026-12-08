@@ -1,56 +1,100 @@
-# unity-webplayer-port
+# unity-webplayer-silicon
 
-A clean-room, cross-platform player for the dead Unity Web Player (2010–2015 era),
-booting old `.unity3d` browser games from files you own. No bundled Unity
-binaries, no emulator-as-proxy — the container is parsed, the game's own
-managed assemblies are hosted on a modern .NET runtime, and the old
-UnityEngine API surface is reimplemented.
+A clean-room reimplementation of the Unity Web Player, written in C# on .NET 10.
 
-Status: M0 (container parser + CLI). See `docs/roadmap.md`.
+It reads `.unity3d` bundles that you supply, loads the game's managed assemblies on a
+modern .NET runtime, and provides its own `UnityEngine` API surface. No Unity binaries
+are used or included. The project is not affiliated with Unity Technologies.
 
-## Why
+## Status
 
-Browsers dropped NPAPI in 2015–2016 and Unity ended Web Player support with
-Unity 5.4, stranding thousands of browser games as `.unity3d` files. The only
-working player today (UFunPlayer) is Windows-only and hooks Unity's original
-proprietary DLL. This project aims to be the Ruffle-shaped piece that is
-missing: an independent runtime for old Unity web content.
-
-## Rules
-
-- **Clean-room only.** Nothing from Unity's binaries is copied, bundled, or
-  hooked.
-- **No game data.** `.unity3d` files you supply stay on your machine and are
-  never committed (`testdata/` is gitignored).
-- Built with AI assistance under human direction and play-testing; format
-  knowledge credits the community: AssetStudio, AssetRipper, UnityPackFF,
-  OpenFusion, the quickbms `unity3d_webplayer.bms` script.
+The bundle container, serialized-file, and managed hosting layers work on the sample bundles.
+The renderer has no window output yet. Progress is tracked in
+[issues](https://github.com/niketh-keshavan/unity-webplayer-silicon/issues) and
+[milestones](https://github.com/niketh-keshavan/unity-webplayer-silicon/milestones).
 
 ## Building
 
-Requires the **.NET 10 SDK** (`net10.0`). On macOS with Homebrew (`brew install dotnet@10`):
+You need the .NET 10 SDK.
 
-```bash
-export DOTNET_ROOT=/opt/homebrew/opt/dotnet@10/libexec
-export PATH="/opt/homebrew/opt/dotnet@10/bin:$PATH"
-
+```sh
 dotnet build UnityWebPlayerPort.sln
 dotnet test UnityWebPlayerPort.sln
 ```
 
-### CLI Usage (`uwp`)
+On macOS with Homebrew:
 
-```bash
-# List contained files in a bundle
-dotnet run --project src/Uwp.Cli -- list path/to/game.unity3d
-
-# Inspect header, flags, storage blocks, and entry table
-dotnet run --project src/Uwp.Cli -- inspect path/to/game.unity3d
-
-# Extract contained files safely into an output directory
-dotnet run --project src/Uwp.Cli -- extract path/to/game.unity3d -o extracted/
+```sh
+brew install dotnet@10
+export DOTNET_ROOT="$(brew --prefix dotnet@10)/libexec"
+export PATH="$(brew --prefix dotnet@10)/bin:$PATH"
 ```
+
+Real-bundle tests need game files in a `testdata/` directory at the repository root.
+Without them those tests return early and are reported as passed, so CI does not exercise them.
+
+## Command-line tool
+
+`dotnet build` produces the `uwp` command as a managed assembly. Run it with `dotnet`:
+
+```sh
+dotnet src/Uwp.Cli/bin/Debug/net10.0/uwp.dll --help
+```
+
+| Command | Purpose |
+|---------|---------|
+| `list <bundle>` | List the files in a bundle |
+| `inspect <bundle>` | Show the header and file table (plus storage blocks for UnityFS bundles) |
+| `extract <bundle> [-o DIR]` | Extract files (default: `<bundle>_extracted`) |
+| `dump-scene <bundle> [--json] [--file NAME]` | Dump scene objects from the serialized files |
+| `api-audit <bundle> [--json] [--markdown PATH]` | List the `UnityEngine` types and members the game references |
+| `shim-check <bundle> [--json]` | Check which game references the shim can bind |
+| `run-headless <bundle> [--frames N] [--level N] [--json] [--verbose]` | Boot a level without a window and run N frames |
+
+Examples:
+
+```sh
+uwp() { dotnet src/Uwp.Cli/bin/Debug/net10.0/uwp.dll "$@"; }
+
+uwp list path/to/game.unity3d
+uwp extract path/to/game.unity3d -o extracted/
+uwp run-headless path/to/game.unity3d --frames 60
+```
+
+`api-audit --markdown` appends a new section each time it runs. Remove the old section
+before re-running on the same bundle.
+
+## Layout
+
+- `src/Uwp.Formats`: bundle containers, decompression, SerializedFile and TypeTree readers.
+- `src/Uwp.Runtime`: assembly hosting and the player loop.
+- `src/UnityEngine`: the clean-room `UnityEngine` API surface.
+- `src/Uwp.Cli`: the `uwp` command.
+- `src/Uwp.Backend.SilkGL`: OpenGL backend (skeleton).
+- `tests/`: `Uwp.Formats.Tests` and `UnityEngine.Tests`.
+- `docs/`: format notes.
+
+## Legal and clean-room policy
+
+- The repository contains no Unity binaries, no Unity runtime DLLs, and no game files.
+  Bundles you supply stay on your machine. `testdata/`, `*.unity3d`, `*.asset`, and
+  `extracted/` are gitignored.
+- Nothing is copied from Unity's proprietary runtime, and nothing hooks it. The format notes
+  come from observed bytes and public documentation.
+- Other open-source projects were read for cross-checking only. Check a project's license
+  before quoting from it.
+- "Unity" is a trademark of Unity Technologies.
+
+## Credits
+
+Format knowledge draws on AssetStudio, AssetRipper, UnityPackFF, OpenFusion, the quickbms
+`unity3d_webplayer.bms` script, and UFunPlayer (as a behavioral reference only). See
+[docs/format-notes.md](docs/format-notes.md) for how each is used.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-AGPL-3.0 — see `LICENSE`.
+AGPL-3.0. See [LICENSE](LICENSE).
