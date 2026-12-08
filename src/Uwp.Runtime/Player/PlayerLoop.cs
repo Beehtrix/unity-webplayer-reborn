@@ -480,14 +480,12 @@ public sealed class PlayerLoop
 
     /// <summary>
     /// Runs OnMouse* picking for this frame: <c>Camera.main</c> under <c>Input.mousePosition</c>, with
-    /// <c>GetMouseButton(0)</c> as the press state. With no Camera.main nothing is picked this frame and the
-    /// hover and press state from earlier frames is kept.
+    /// <c>GetMouseButton(0)</c> as the press state. Called unconditionally even when <c>Camera.main</c>
+    /// is null so stale hover/press state is cleared if the camera disappears.
     /// </summary>
     private static void PickMouse()
     {
-        Camera? camera = Camera.main;
-        if (camera == null) return;
-        MousePicking.Update(camera, Input.mousePosition, Input.GetMouseButton(0));
+        MousePicking.Update(Camera.main, Input.mousePosition, Input.GetMouseButton(0));
     }
 
     private void DrawAll()

@@ -499,6 +499,137 @@ namespace Uwp.Formats.Tests
             }
         }
 
+        [Fact]
+        public void MousePicking_InStep_CameraDisappearsMidPress_FiresExitAndClearsPressState()
+        {
+            Isolate();
+            Log.Events.Clear();
+            MousePicking.Reset();
+
+            Camera cam = PlaceCamera(new Vector3(0f, 0f, -10f));
+            PlayerProbes.MouseProbe target = PlaceMouseTarget(Vector3.zero);
+
+            var loop = new PlayerLoop();
+            loop.Boot(new FakeSceneLoader(1, _ => Scene("level0", target)), 0);
+
+            var pointer = new ScriptedPointer { X = 480f, Y = 300f, Down = true };
+            try
+            {
+                Input.SetSource(pointer);
+                Log.Events.Clear();
+
+                loop.Step(); // hover + press over target
+
+                cam.enabled = false;
+                Assert.Null(Camera.main);
+                loop.Step(); // camera gone while button held: OnMouseExit fires, drag continues on pressed collider
+
+                pointer.Down = false;
+                loop.Step(); // button released while camera still gone: OnMouseUp fires and press state clears
+
+                cam.enabled = true;
+                pointer.Down = true;
+                loop.Step(); // camera returns + fresh press: fires Enter/Over/Down rather than stale Drag or delayed Up
+
+                Assert.Equal(
+                    new[]
+                    {
+                        "Enter", "Over", "Down", "Update",
+                        "Exit", "Drag", "Update",
+                        "Up", "Update",
+                        "Enter", "Over", "Down", "Update",
+                    },
+                    Log.Events);
+                Assert.Equal(0, loop.Report().ExceptionTotal);
+            }
+            finally
+            {
+                Input.SetSource(null);
+                Input.ClearState();
+                MousePicking.Reset();
+            }
+        }
+
+        [Fact]
+        public void MousePicking_InStep_InactiveMainCameraDoesNotHijackActiveCamera()
+        {
+            Isolate();
+            Log.Events.Clear();
+            MousePicking.Reset();
+
+            var inactiveGo = new GameObject("InactiveMainCamera") { tag = "MainCamera" };
+            Camera inactiveCam = inactiveGo.AddComponent<Camera>();
+            inactiveGo.SetActive(false);
+
+            Camera activeCam = PlaceCamera(new Vector3(0f, 0f, -10f));
+            PlayerProbes.MouseProbe target = PlaceMouseTarget(Vector3.zero);
+
+            Assert.True(inactiveCam.enabled);
+            Assert.False(inactiveCam.isActiveAndEnabled);
+            Assert.Equal(activeCam, Camera.main);
+            Assert.Equal(new[] { activeCam }, Camera.allCameras);
+
+            var loop = new PlayerLoop();
+            loop.Boot(new FakeSceneLoader(1, _ => Scene("level0", target)), 0);
+
+            try
+            {
+                Input.SetSource(new ScriptedPointer { X = 480f, Y = 300f });
+                Log.Events.Clear();
+
+                loop.Step();
+                Assert.Equal(new[] { "Enter", "Over", "Update" }, Log.Events);
+                Assert.Equal(0, loop.Report().ExceptionTotal);
+            }
+            finally
+            {
+                Input.SetSource(null);
+                Input.ClearState();
+                MousePicking.Reset();
+            }
+        }
+
+        [Fact]
+        public void MousePicking_Boot_ClearsStalePickingStateWithoutManualReset()
+        {
+            Isolate();
+            Log.Events.Clear();
+
+            var loop = new PlayerLoop();
+            var pointer = new ScriptedPointer { X = 480f, Y = 300f, Down = true };
+            try
+            {
+                // Run 1: leave hover, press, and _wasMouseDown active in MousePicking.
+                loop.Boot(new FakeSceneLoader(1, _ =>
+                {
+                    PlaceCamera(new Vector3(0f, 0f, -10f));
+                    return Scene("level0", PlaceMouseTarget(Vector3.zero));
+                }), 0);
+                Input.SetSource(pointer);
+                loop.Step();
+
+                // Run 2: Boot (via ResetShim) must clear MousePicking without a manual MousePicking.Reset().
+                loop.Boot(new FakeSceneLoader(1, _ =>
+                {
+                    PlaceCamera(new Vector3(0f, 0f, -10f));
+                    return Scene("level0", PlaceMouseTarget(Vector3.zero));
+                }), 0);
+                Input.SetSource(pointer);
+                Log.Events.Clear();
+
+                loop.Step();
+                // If _wasMouseDown had stayed true from Run 1, OnMouseDown would not fire on this fresh press.
+                Assert.Equal(new[] { "Enter", "Over", "Down", "Update" }, Log.Events);
+                Assert.Equal(0, loop.Report().ExceptionTotal);
+            }
+            finally
+            {
+                Input.SetSource(null);
+                Input.ClearState();
+                MousePicking.Reset();
+            }
+        }
+
         [SkippableTheory]
         [InlineData("angry-bots.unity3d")]
         [InlineData("lego-star-wars-yoda-chronicles.unity3d")]
