@@ -668,6 +668,27 @@ fail to decode ("Unexpected end of stream while aligning"). Transforms, PlayerSe
 alignment changes nothing. The remaining cause is in the v5 GameObject tree or
 its field encodings. Tracked in issue #93.
 
+### 9c. Legacy ParticleAnimator TypeTree (class 12)
+
+Evidence: the TypeTree of `sharedassets1.assets` in `www.kongregate.com__boxgame.unity3d` (SerializedFile format 8,
+Unity 3.2.0f4), read from the node strings. The sample bundle is local only; the names below are the observed
+serialized names. Field order after the `m_GameObject` PPtr:
+
+| Serialized name | Type | Shim member |
+|---|---|---|
+| `Does Animate Color?` | bool | `doesAnimateColor` |
+| `colorAnimation[0]` .. `[4]` | ColorRGBA (UInt32 `rgba`), five fixed slots | `colorAnimation` (Color[5]) |
+| `worldRotationAxis` | Vector3f | `worldRotationAxis` |
+| `localRotationAxis` | Vector3f | `localRotationAxis` |
+| `sizeGrow` | float | `sizeGrow` |
+| `rndForce` | Vector3f | `rndForce` |
+| `force` | Vector3f | `force` |
+| `damping` | float | `damping` |
+| `stopSimulation` | bool | not in the shim |
+| `autodestruct` | bool | `autodestruct` |
+
+The packed `rgba` byte order is `[verify]`: the shim decodes r from the low byte. Simulation is not implemented.
+
 ---
 
 ## 9a. Per-version runtime routing
