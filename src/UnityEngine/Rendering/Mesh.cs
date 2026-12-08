@@ -411,7 +411,15 @@ namespace UnityEngine
                 }
                 return _instance;
             }
-            set { _instance = value; }
+            set
+            {
+                // Unity keeps one mesh reference per MeshFilter: assigning through `mesh` makes that
+                // instance the filter's mesh, so `sharedMesh` reads back the same object afterwards.
+                // Game code relies on this (assign `mesh = new Mesh()`, then call
+                // `sharedMesh.RecalculateBounds()`), so the instance must also become the shared mesh.
+                _instance = value;
+                _shared = value;
+            }
         }
 
         /// <summary>Effective mesh for rendering: the instance mesh if one was created/assigned, else sharedMesh (no clone).</summary>

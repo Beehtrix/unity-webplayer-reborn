@@ -404,5 +404,27 @@ namespace Uwp.Formats.Tests
                 .Single(line => line.StartsWith("Exceptions:", StringComparison.Ordinal));
             Assert.Equal("0", exceptions.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1]);
         }
+
+        // Issue #30: lego's GUI screens threw NullReferenceException from GUIEd_Screen.Update every frame
+        // (GUIObjectImageData.CreateImageGameObject: `mesh = new Mesh()` then
+        // `sharedMesh.RecalculateBounds()` read back null). The bound is zero so a regression that starts
+        // throwing in the splash loop fails here rather than passing on a completed-frames check.
+        [SkippableFact]
+        public void RunHeadless_LegoScreensUpdateWithoutExceptions()
+        {
+            string path = TestBundles.Require("lego-star-wars-yoda-chronicles.unity3d");
+
+            var stdout = new StringWriter();
+            var stderr = new StringWriter();
+            int exit = CliApp.Run(new[] { "run-headless", path, "--frames", "300" }, stdout, stderr);
+
+            Assert.True(exit == 0, "stderr: " + stderr);
+            string text = stdout.ToString();
+            Assert.Contains("300/300 completed", text);
+
+            string exceptions = text.Split('\n')
+                .Single(line => line.StartsWith("Exceptions:", StringComparison.Ordinal));
+            Assert.Equal("0", exceptions.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1]);
+        }
     }
 }
