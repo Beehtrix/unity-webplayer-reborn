@@ -12,5 +12,6 @@
     <InternalsVisibleTo Include="Uwp.Backend.SilkGL" />
     <InternalsVisibleTo Include="Uwp.Formats.Tests" />
     <InternalsVisibleTo Include="UnityEngine.Tests" />
+    <InternalsVisibleTo Include="Uwp.Backend.SilkGL.Tests" />
   </ItemGroup>
 </Project>

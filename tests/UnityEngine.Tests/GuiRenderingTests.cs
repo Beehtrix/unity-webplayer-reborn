@@ -36,6 +36,7 @@ namespace UnityEngine.Tests
             {
                 return FixedAdvanceFontMetrics.Measure(text, fontSize);
             }
+            public void SetClip(Rect? clip) { }
         }
 
         private sealed class RecordingRender : IRenderBackend

@@ -151,7 +151,7 @@ namespace UnityEngine
             return list.ToArray();
         }
 
-        /// <summary>Creates a GameObject with the stub components Unity uses for each primitive (no mesh data).</summary>
+        /// <summary>Creates a GameObject with a procedural primitive mesh, MeshRenderer, and matching collider.</summary>
         public static GameObject CreatePrimitive(PrimitiveType type)
         {
             string name;
@@ -166,7 +166,8 @@ namespace UnityEngine
                 default: name = "Cube"; colliderType = typeof(BoxCollider); break;
             }
             var go = new GameObject(name);
-            go.AddComponentInternal(typeof(MeshFilter), 0);
+            var mf = (MeshFilter)go.AddComponentInternal(typeof(MeshFilter), 0);
+            mf.sharedMesh = PrimitiveMeshes.Create(type);
             go.AddComponentInternal(typeof(MeshRenderer), 0);
             go.AddComponentInternal(colliderType, 0);
             return go;

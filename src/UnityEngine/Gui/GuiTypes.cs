@@ -261,6 +261,9 @@ namespace UnityEngine
 
     public partial class GUISkin
     {
+        /// <summary>Optional provider for the default box background texture (installed by a GUI backend).</summary>
+        internal static Func<Texture2D> DefaultBoxBackground;
+
         private GUIStyle _box, _button, _label, _textField, _textArea, _toggle, _window;
         private GUIStyle _horizontalSlider, _horizontalSliderThumb, _verticalSlider, _verticalSliderThumb;
         private GUIStyle[] _customStyles = new GUIStyle[0];
@@ -268,6 +271,7 @@ namespace UnityEngine
         public GUISkin()
         {
             _box = new GUIStyle { padding = new RectOffset(4, 4, 4, 4), alignment = TextAnchor.UpperLeft };
+            if (DefaultBoxBackground != null) _box.normal.background = DefaultBoxBackground();
             _button = new GUIStyle { padding = new RectOffset(6, 6, 4, 4), alignment = TextAnchor.MiddleCenter, stretchWidth = true };
             _label = new GUIStyle { padding = new RectOffset(2, 2, 2, 2), alignment = TextAnchor.MiddleLeft, stretchWidth = true };
             _textField = new GUIStyle { padding = new RectOffset(4, 4, 2, 2), alignment = TextAnchor.MiddleLeft, stretchWidth = true };

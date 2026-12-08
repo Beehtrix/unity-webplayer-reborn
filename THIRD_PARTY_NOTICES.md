@@ -1,0 +1,22 @@
+# Third-party notices
+
+## Liberation Sans (fallback UI font)
+
+- Files: `src/Uwp.Backend.SilkGL/Assets/Fonts/LiberationSans-Regular.ttf`, `LiberationSans-Bold.ttf`
+- Version: Liberation Fonts 2.1.5, from the official release at https://github.com/liberationfonts/liberation-fonts
+- Copyright: Digitized data copyright (c) 2010 Google Corporation; Copyright (c) 2012 Red Hat, Inc.
+- License: SIL Open Font License 1.1. The license text is in `src/Uwp.Backend.SilkGL/Assets/Fonts/LICENSE-LiberationSans.txt`.
+- Used by the GL GUI backend to rasterize glyph atlases.
+
+## StbTrueTypeSharp
+
+- NuGet package `StbTrueTypeSharp` 1.26.13 (https://github.com/StbSharp/StbTrueTypeSharp; license: `Unlicense OR MIT`), used to bake glyph atlases.
+
+## Silk.NET
+
+- NuGet packages `Silk.NET.OpenGL`, `Silk.NET.Windowing`, `Silk.NET.Input` 2.23.0 (MIT), used for the GL context and bindings.
+
+## Project-generated fallback assets
+
+- Files: `src/Uwp.Backend.SilkGL/Assets/Textures/gui_box.png`, `missing_texture.png`
+- License: Covered under the repository license (`LICENSE`, GNU AGPL-3.0).

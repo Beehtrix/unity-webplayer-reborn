@@ -44,6 +44,12 @@ public sealed record PlayerOptions
 
     /// <summary>Optional live echo of every log line (used by --verbose).</summary>
     public Action<string>? Echo { get; init; }
+
+    /// <summary>
+    /// When true, <see cref="PlayerLoop.Step"/> skips the OnGUI pass so an external renderer
+    /// (such as <c>GuiFramePass</c>) can invoke <see cref="PlayerLoop.DrawOnGui"/> once per frame.
+    /// </summary>
+    public bool DeferOnGui { get; init; }
 }
 
 public sealed record LogRecord(int Frame, string Type, string Message, string? BehaviourType);
@@ -250,7 +256,10 @@ public sealed class PlayerLoop
             NavigationRuntime.Tick(dt);
         });
 
-        Guard("OnGUI", () => GuiPass.Run(DrawAll));
+        if (!_options.DeferOnGui)
+        {
+            Guard("OnGUI", () => GuiPass.Run(DrawAll));
+        }
 
         Guard("LevelLoad", ProcessPendingLevels);
         RecordRunInstances();
@@ -425,6 +434,16 @@ public sealed class PlayerLoop
             mb.m_Started = true;
             if (Messaging.CallLifecycle(mb, "Start")) Count("Start");
         }
+    }
+
+    /// <summary>
+    /// Invokes every live MonoBehaviour's OnGUI inside the loop's exception guard.
+    /// Intended for external GUI render passes when <see cref="PlayerOptions.DeferOnGui"/> is true.
+    /// </summary>
+    public void DrawOnGui()
+    {
+        if (!_booted || Application.quitRequested) return;
+        Guard("OnGUI", DrawAll);
     }
 
     private void DrawAll()
