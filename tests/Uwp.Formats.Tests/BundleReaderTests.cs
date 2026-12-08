@@ -322,16 +322,16 @@ public class BundleReaderTests
         byte[] b = Utf8("web player v6 payload");
 
         byte[] file = BuildUnityFsBundle(
-            "UnityWeb", 6, "5.x.x", "5.3.3f1",
+            "UnityWeb", 6, "5.x.x", "5.3.3f10",
             new[] { ("a.bin", a, 0u), ("b.txt", b, 0u) },
             blocksInfoCompression: CompressionType.Lz4HC);
 
-        // Header fields end at 47; byte 47 is the UnityWeb v6 padding byte, not part of any field.
-        const int headerFieldEnd = 47;
+        // Header fields end at 48 (already 16-byte aligned); byte 48 is the UnityWeb v6 padding byte.
+        const int headerFieldEnd = 48;
         Assert.Equal(0, file[headerFieldEnd]);
 
-        // A nonzero pad byte must still be skipped. Padding to 16 bytes instead of skipping one byte
-        // would start the LZ4HC decode at 47 and fail on this byte.
+        // A nonzero pad byte must still be skipped. Neither skipping 0 bytes nor 16-byte alignment
+        // moves past offset 48, so both would start the LZ4HC decode at 48 and fail on this byte.
         file[headerFieldEnd] = 0xAA;
 
         using BundleFile bundle = Open(file);
