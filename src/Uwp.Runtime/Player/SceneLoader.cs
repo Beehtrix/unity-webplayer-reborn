@@ -56,6 +56,8 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
     private readonly List<string> _tags = new();
     private Dictionary<string, List<Type>>? _typeIndex;
     private readonly List<string> _typeLoadErrors = new();
+    private readonly Dictionary<string, byte[]> _streamsByKey = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, byte[]?> _streamsByBase = new(StringComparer.Ordinal);
 
     /// <summary>MonoBehaviours skipped because their script type was not found in the game assemblies.</summary>
     public int ScriptNotFoundCount { get; private set; }
@@ -85,6 +87,20 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
 
         foreach ((string name, byte[] data) in entries)
         {
+            if (IsStreamEntry(name))
+            {
+                string streamKey = NormalizeKey(name);
+                _streamsByKey.TryAdd(streamKey, data);
+                string baseKey = BaseKey(streamKey);
+                if (!_streamsByBase.TryAdd(baseKey, data))
+                {
+                    // Ambiguous basename across multiple stream entries: only exact normalized paths can resolve them.
+                    _streamsByBase[baseKey] = null;
+                }
+
+                continue;
+            }
+
             if (data.Length >= 2 && data[0] == (byte)'M' && data[1] == (byte)'Z')
             {
                 continue; // managed assembly, not a SerializedFile
@@ -540,7 +556,13 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
     {
         if (!BuiltinComponentFactory.IsKnown(info.ClassId))
         {
-            WarnOnce($"class:{info.ClassId}", $"built-in class {info.ClassId} ({BuiltinComponentFactory.NameOf(info.ClassId)}) is not supported; skipped");
+            if (BuiltinComponentFactory.IsQuiet(info.ClassId))
+            {
+                return null; // engine component the player does not simulate; expected in game content
+            }
+
+            string typeName = info.Type?.Tree?.Nodes is { Count: > 0 } nodes ? nodes[0].Type : "?";
+            WarnOnce($"class:{info.ClassId}", $"built-in class {info.ClassId} ({typeName}) is not supported; skipped");
             return null;
         }
 
@@ -593,7 +615,21 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
         }
 
         _objects[(file, info.PathId)] = shim;
-        BuiltinComponentFactory.Populate(shim, info.ClassId, raw, binder);
+        try
+        {
+            BuiltinComponentFactory.Populate(shim, info.ClassId, raw, binder);
+        }
+        catch
+        {
+            _objects.Remove((file, info.PathId));
+            if (shim is UE.Component c && owner is not null)
+            {
+                owner.m_Components.Remove(c);
+            }
+
+            throw;
+        }
+
         return shim;
     }
 
@@ -812,6 +848,13 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
             return file;
         }
 
+        // Engine-owned resources (built-in shaders, default textures and materials) are never shipped in the bundle.
+        // References to them resolve to null by design; the renderer substitutes its own defaults.
+        if (key is "unity default resources" or "unity_builtin_extra" || BaseKey(key) is "unity default resources" or "unity_builtin_extra")
+        {
+            return null;
+        }
+
         WarnOnce($"external:{path}", $"external '{path}' is not in the bundle; references to it resolve to null");
         return null;
     }
@@ -857,7 +900,28 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
     // ---- helpers ---------------------------------------------------------------------------------------------
 
     private ValueBinder BinderFor(SerializedFile file) =>
-        new ValueBinder(pp => Resolve(file, pp), WarnOnce);
+        new ValueBinder(pp => Resolve(file, pp), WarnOnce) { StreamReader = ReadStream };
+
+    /// <summary>Bytes of a streamed (.resS) payload, sliced from its bundle entry; null when the entry is missing.</summary>
+    private byte[]? ReadStream(FA.StreamInfo info)
+    {
+        string key = NormalizeKey(info.Path);
+        if (!_streamsByKey.TryGetValue(key, out byte[]? data)
+            && (!_streamsByBase.TryGetValue(BaseKey(key), out data) || data is null))
+        {
+            return null;
+        }
+
+        if (info.Offset < 0 || info.Size < 0 || info.Offset > data.Length || info.Size > data.Length - info.Offset)
+        {
+            return null;
+        }
+
+        return data.AsSpan((int)info.Offset, (int)info.Size).ToArray();
+    }
+
+    private static bool IsStreamEntry(string name) =>
+        name.EndsWith(".resS", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".resource", StringComparison.OrdinalIgnoreCase);
 
     private TypeTreeObject? ReadRaw(SerializedFile file, ObjectInfo info)
     {
@@ -975,19 +1039,13 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
         }
     }
 
-    /// <summary>Reads bundle entries into memory, skipping raw stream blobs (.resS/.resource) that are never parsed.</summary>
+    /// <summary>Reads bundle entries into memory. Stream blobs (.resS/.resource) are kept for StreamData reads.</summary>
     private static IReadOnlyList<(string name, byte[] data)> ReadEntries(BundleFile bundle)
     {
         ArgumentNullException.ThrowIfNull(bundle);
         var entries = new List<(string name, byte[] data)>();
         foreach (BundleEntry entry in bundle.Entries)
         {
-            if (entry.Path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase)
-                || entry.Path.EndsWith(".resource", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
             entries.Add((entry.Path, entry.ReadAllBytes()));
         }
 

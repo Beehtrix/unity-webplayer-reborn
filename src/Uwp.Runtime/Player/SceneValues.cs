@@ -174,6 +174,9 @@ internal sealed class ValueBinder
         _warnOnce = warnOnce;
     }
 
+    /// <summary>Reads a streamed (.resS) payload by its StreamData reference; null when the stream is not in the bundle.</summary>
+    public Func<Uwp.Formats.Assets.StreamInfo, byte[]?>? StreamReader { get; init; }
+
     public UE.Object? Resolve(PPtr pptr) => pptr.IsNull ? null : _resolve(pptr);
 
     public void Report(string key, string message) => _warnOnce(key, message);
