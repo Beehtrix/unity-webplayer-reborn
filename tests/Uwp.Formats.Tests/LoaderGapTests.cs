@@ -505,16 +505,18 @@ public class LoaderGapTests
         // yet, so that one warning is expected; any other unsupported built-in class is still a gap.
         // Exception: classes 164/168/170 (AudioReverbFilter, AudioEchoFilter, AudioDistortionFilter) come from
         // angry-bots' file level0 (the first level the multi-level loader now reaches, #39); they are audio DSP
-        // filters the headless player does not simulate, tracked in #104.
+        // filters the headless player does not simulate, tracked in #104. The exemption is scoped to angry-bots so
+        // the same gap in another bundle still fails.
+        bool angryBots = name == "angry-bots.unity3d";
         Assert.DoesNotContain(loader.Warnings, w => w.Contains("built-in class", StringComparison.Ordinal)
             && !w.Contains("built-in class 89 ", StringComparison.Ordinal)
-            && !w.Contains("built-in class 164 ", StringComparison.Ordinal)
-            && !w.Contains("built-in class 168 ", StringComparison.Ordinal)
-            && !w.Contains("built-in class 170 ", StringComparison.Ordinal));
+            && !(angryBots && (w.Contains("built-in class 164 ", StringComparison.Ordinal)
+                               || w.Contains("built-in class 168 ", StringComparison.Ordinal)
+                               || w.Contains("built-in class 170 ", StringComparison.Ordinal))));
         // Texture2D format 2 (ARGB4444) textures in angry-bots' file level0 have the same story: their size is
-        // known to TextureCodec but no decode path exists yet; also tracked in #104.
+        // known to TextureCodec but no decode path exists yet; also tracked in #104, also angry-bots only.
         Assert.DoesNotContain(loader.Warnings, w => w.Contains("is not decoded", StringComparison.Ordinal)
-            && !w.Contains("Texture2D format 2 ", StringComparison.Ordinal));
+            && !(angryBots && w.Contains("Texture2D format 2 ", StringComparison.Ordinal)));
         Assert.DoesNotContain(loader.Warnings, w => w.Contains("external '", StringComparison.Ordinal));
         Assert.DoesNotContain(loader.Warnings, w => w.Contains("mesh", StringComparison.Ordinal));
     }
