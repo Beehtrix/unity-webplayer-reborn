@@ -126,7 +126,7 @@ internal static class BuiltinComponentFactory
 
         if (shim is UE.ParticleAnimator particleAnimator)
         {
-            particleAnimator.colorAnimation = ReadParticleColors(raw);
+            particleAnimator.colorAnimation = ReadParticleColors(raw, binder);
         }
 
         if (shim is UE.LineRenderer line)
@@ -256,7 +256,8 @@ internal static class BuiltinComponentFactory
         Component(FA.ClassId.GUITexture, () => new UE.GUITexture(),
             ("m_Texture", "texture"), ("m_Color", "color"), ("m_PixelInset", "pixelInset"));
         // TextMesh (class 102). Field names observed in the bundles' type trees; m_Color and m_RichText were
-        // seen on some objects only, and the binder skips fields that are absent.
+        // seen on some objects only, and the binder skips fields that are absent. m_Color is a packed rgba on
+        // 4.x trees and r/g/b/a floats on 3.x (see ValueBinder.TryConvert).
         Component(102, () => new UE.TextMesh(),
             ("m_Text", "text"), ("m_Font", "font"), ("m_FontSize", "fontSize"), ("m_FontStyle", "fontStyle"),
             ("m_CharacterSize", "characterSize"), ("m_LineSpacing", "lineSpacing"), ("m_TabSize", "tabSize"),
@@ -283,20 +284,17 @@ internal static class BuiltinComponentFactory
 
     /// <summary>
     /// Reads the five colour keys. The TypeTree has five ColorRGBA slots (colorAnimation[0..4]), each a packed UInt32
-    /// named rgba. Missing slots stay default. [verify] Byte order: decoded here as r in the low byte, then g, b, a.
-    /// Not confirmed against a game that reads the colours back.
+    /// named rgba. Missing slots stay default. Decoding is shared with the other packed colours (ValueBinder);
+    /// its [verify] on the red/blue byte order applies here too. Not confirmed against a game that reads the colours back.
     /// </summary>
-    private static UE.Color[] ReadParticleColors(TypeTreeObject raw)
+    private static UE.Color[] ReadParticleColors(TypeTreeObject raw, ValueBinder binder)
     {
         var colors = new UE.Color[5];
         for (int i = 0; i < colors.Length; i++)
         {
-            if (TreeValues.Get(raw, $"colorAnimation[{i}]") is IDictionary<string, object?> slot
-                && TreeValues.TryDouble(TreeValues.Get(slot, "rgba"), out double packed))
+            if (binder.TryConvert(TreeValues.Get(raw, $"colorAnimation[{i}]"), typeof(UE.Color), out object? c))
             {
-                uint p = (uint)packed;
-                colors[i] = new UE.Color((p & 0xFF) / 255f, ((p >> 8) & 0xFF) / 255f,
-                    ((p >> 16) & 0xFF) / 255f, ((p >> 24) & 0xFF) / 255f);
+                colors[i] = (UE.Color)c!;
             }
         }
 
