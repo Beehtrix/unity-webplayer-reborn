@@ -8,36 +8,18 @@ namespace Uwp.Formats.Tests;
 
 /// <summary>
 /// Regression checks against user-supplied bundles in the gitignored testdata/ folder.
-/// Each case is a no-op when its bundle is absent (CI, fresh clones).
+/// Each case is skipped when its bundle is absent (CI, fresh clones).
 /// </summary>
 public class RealBundleTests
 {
-    private static string? FindBundle(string name)
-    {
-        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "testdata", name);
-            if (File.Exists(candidate))
-            {
-                return candidate;
-            }
-        }
-
-        return null;
-    }
-
-    [Theory]
+    [SkippableTheory]
     [InlineData("tropical-skiing.unity3d")]          // 2.6.1f3, SerializedFile v6
     [InlineData("angry-bots.unity3d")]                // 3.4.1f5, v8, multi-level
     [InlineData("lego-star-wars-yoda-chronicles.unity3d")] // 4.1.2f1, v9
     [InlineData("slender-eight-pages.unity3d")]       // 4.3.4f1, v9
     public void DumpScene_DecodesEveryObjectWithoutErrors(string bundle)
     {
-        string? path = FindBundle(bundle);
-        if (path is null)
-        {
-            return;
-        }
+        string path = TestBundles.Require(bundle);
 
         var stdout = new StringWriter();
         var stderr = new StringWriter();

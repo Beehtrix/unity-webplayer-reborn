@@ -31,7 +31,7 @@ export PATH="$(brew --prefix dotnet@10)/bin:$PATH"
 ```
 
 Real-bundle tests need game files in a `testdata/` directory at the repository root.
-Without them those tests return early and are reported as passed, so CI does not exercise them.
+Without them those tests are reported as skipped, and CI runs everything else.
 
 ## Command-line tool
 
