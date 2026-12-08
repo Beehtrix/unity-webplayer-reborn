@@ -383,8 +383,12 @@ namespace UnityEngine
                 }
                 return _instance;
             }
-            // Assigning a mesh replaces the filter's mesh outright (no instancing), so sharedMesh sees it too.
-            set { _instance = value; _shared = value; }
+            set { _instance = value; }
+        }
+
+        internal Mesh EffectiveMesh
+        {
+            get { return _instance ?? _shared; }
         }
     }
 
@@ -486,7 +490,7 @@ namespace UnityEngine
         internal override Mesh BoundsMesh()
         {
             MeshFilter filter = GetComponent<MeshFilter>();
-            return filter == null ? null : filter.sharedMesh;
+            return filter == null ? null : filter.EffectiveMesh;
         }
     }
 

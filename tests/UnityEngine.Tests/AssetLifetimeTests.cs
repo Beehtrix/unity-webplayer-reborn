@@ -14,6 +14,8 @@ namespace UnityEngine.Tests
             void Awake() { Awakes++; }
         }
 
+        public class DataAssetProbe : ScriptableObject { }
+
         [Fact]
         public void AssetGameObjectIsNeverActiveInHierarchy()
         {
@@ -78,14 +80,56 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void MeshFilterMeshAssignmentIsVisibleAsSharedMesh()
+        public void ChildParentedUnderAssetIsInactiveAndSkippedByFind()
         {
-            var filter = new GameObject("meshed").AddComponent<MeshFilter>();
-            var mesh = new Mesh();
+            int before = AssetProbe.Awakes;
+            var assetParent = new GameObject("asset_parent");
+            assetParent.m_IsAsset = true;
 
-            filter.mesh = mesh;
+            var child = new GameObject("scene_child");
+            child.transform.parent = assetParent.transform;
+            var probe = child.AddComponent<AssetProbe>();
 
-            Assert.Same(mesh, filter.sharedMesh);
+            Assert.False(child.activeInHierarchy);
+            Assert.DoesNotContain(probe, Object.FindObjectsOfType(typeof(AssetProbe)));
+            Assert.Equal(before, AssetProbe.Awakes);
+        }
+
+        [Fact]
+        public void InstantiatedDataAssetPreservesAssetStatus()
+        {
+            var scriptable = ScriptableObject.CreateInstance<DataAssetProbe>();
+            var scriptableClone = (DataAssetProbe)Object.Instantiate(scriptable);
+
+            Assert.True(scriptableClone.m_IsAsset);
+            Assert.DoesNotContain(scriptableClone, Object.FindSceneObjectsOfType(typeof(DataAssetProbe)));
+            Assert.Contains(scriptableClone, Object.FindObjectsOfType(typeof(DataAssetProbe)));
+
+            var meshAsset = new Mesh();
+            meshAsset.m_IsAsset = true;
+            var meshClone = (Mesh)Object.Instantiate(meshAsset);
+
+            Assert.True(meshClone.m_IsAsset);
+            Assert.DoesNotContain(meshClone, Object.FindSceneObjectsOfType(typeof(Mesh)));
+            Assert.Contains(meshClone, Object.FindObjectsOfType(typeof(Mesh)));
+        }
+
+        [Fact]
+        public void MeshFilterMeshAssignmentDoesNotOverwriteSharedMesh()
+        {
+            var go = new GameObject("meshed");
+            var filter = go.AddComponent<MeshFilter>();
+            var renderer = go.AddComponent<MeshRenderer>();
+            var shared = new Mesh();
+            var instance = new Mesh();
+
+            filter.sharedMesh = shared;
+            Assert.Same(shared, renderer.BoundsMesh());
+
+            filter.mesh = instance;
+            Assert.Same(shared, filter.sharedMesh);
+            Assert.Same(instance, filter.mesh);
+            Assert.Same(instance, renderer.BoundsMesh());
         }
     }
 }

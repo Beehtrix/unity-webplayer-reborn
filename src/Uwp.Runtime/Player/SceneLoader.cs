@@ -58,6 +58,7 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
     private readonly List<string> _typeLoadErrors = new();
     private readonly Dictionary<string, byte[]> _streamsByKey = new(StringComparer.Ordinal);
     private readonly Dictionary<string, byte[]?> _streamsByBase = new(StringComparer.Ordinal);
+    private readonly object _materializeLock = new();
 
     /// <summary>MonoBehaviours skipped because their script type was not found in the game assemblies.</summary>
     public int ScriptNotFoundCount { get; private set; }
@@ -157,39 +158,51 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
                 Array.Empty<string>());
         }
 
-        int start = _warnings.Count;
-        if (index == 0)
+        lock (_materializeLock)
         {
-            ApplyGlobalManagers();
-        }
-
-        var roots = new List<UE.GameObject>();
-        foreach (ObjectInfo info in file.Objects)
-        {
-            if (info.ClassId == ClassGameObject)
+            bool previousAssetMode = _materializingAsset;
+            _materializingAsset = false;
+            try
             {
-                if (Materialize(file, info.PathId) is UE.GameObject go && go.m_Transform.m_Parent is null)
+                int start = _warnings.Count;
+                if (index == 0)
                 {
-                    roots.Add(go);
+                    ApplyGlobalManagers();
                 }
+
+                var roots = new List<UE.GameObject>();
+                foreach (ObjectInfo info in file.Objects)
+                {
+                    if (info.ClassId == ClassGameObject)
+                    {
+                        if (Materialize(file, info.PathId) is UE.GameObject go && go.m_Transform.m_Parent is null)
+                        {
+                            roots.Add(go);
+                        }
+                    }
+                    else if (info.ClassId == ClassMonoBehaviour)
+                    {
+                        Materialize(file, info.PathId);
+                    }
+                }
+
+                var behaviours = new List<UE.MonoBehaviour>();
+                foreach (ObjectInfo info in file.Objects)
+                {
+                    if (info.ClassId == ClassMonoBehaviour
+                        && _objects.TryGetValue((file, info.PathId), out UE.Object? o) && o is UE.MonoBehaviour mb)
+                    {
+                        behaviours.Add(mb);
+                    }
+                }
+
+                return new LoadedScene(name, roots, behaviours, _warnings.GetRange(start, _warnings.Count - start));
             }
-            else if (info.ClassId == ClassMonoBehaviour)
+            finally
             {
-                Materialize(file, info.PathId);
+                _materializingAsset = previousAssetMode;
             }
         }
-
-        var behaviours = new List<UE.MonoBehaviour>();
-        foreach (ObjectInfo info in file.Objects)
-        {
-            if (info.ClassId == ClassMonoBehaviour
-                && _objects.TryGetValue((file, info.PathId), out UE.Object? o) && o is UE.MonoBehaviour mb)
-            {
-                behaviours.Add(mb);
-            }
-        }
-
-        return new LoadedScene(name, roots, behaviours, _warnings.GetRange(start, _warnings.Count - start));
     }
 
     // ---- IObjectResolver -------------------------------------------------------------------------------------
@@ -203,8 +216,11 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
             return null;
         }
 
-        SerializedFile? target = FileFor(from, pptr.FileId);
-        return target is null ? null : Materialize(target, pptr.PathId);
+        lock (_materializeLock)
+        {
+            SerializedFile? target = FileFor(from, pptr.FileId);
+            return target is null ? null : Materialize(target, pptr.PathId);
+        }
     }
 
     // ---- global managers ------------------------------------------------------------------------------------
@@ -351,23 +367,80 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
     // ---- materialization -------------------------------------------------------------------------------------
 
     /// <summary>
-    /// True while a Resources.Load/LoadAll resolves its object: everything materialized in that window (the prefab
-    /// GameObject, its transforms, components and children) is an asset, not a scene object. Assets never run
-    /// lifecycle messages and are not found by FindObjectsOfType; Instantiate copies them into the scene.
+    /// True while a Resources.Load/LoadAll resolves its object (guarded by <see cref="_materializeLock"/>): everything
+    /// materialized in that window (the prefab GameObject, its transforms, components and children) is marked as an
+    /// asset, not a scene object. Asset GameObjects and Components are never active in the hierarchy, never run
+    /// lifecycle messages, and are excluded from FindObjectsOfType/FindSceneObjectsOfType; non-component assets
+    /// (Mesh, Material, Texture2D, ScriptableObject) are excluded from FindSceneObjectsOfType while remaining
+    /// discoverable by FindObjectsOfType per Unity semantics. Instantiate copies prefab graphs into the scene.
     /// </summary>
     private bool _materializingAsset;
 
     private UE.Object? ResolveAsset(SerializedFile file, PPtr pptr)
     {
-        bool previous = _materializingAsset;
-        _materializingAsset = true;
-        try
+        lock (_materializeLock)
         {
-            return Resolve(file, pptr);
+            bool previous = _materializingAsset;
+            _materializingAsset = true;
+            try
+            {
+                UE.Object? obj = Resolve(file, pptr);
+                if (obj is not null)
+                {
+                    MarkAssetGraph(obj);
+                }
+
+                return obj;
+            }
+            finally
+            {
+                _materializingAsset = previous;
+            }
         }
-        finally
+    }
+
+    private static void MarkAssetGraph(UE.Object root)
+    {
+        if (root is UE.GameObject go)
         {
-            _materializingAsset = previous;
+            MarkGameObjectAsset(go, new HashSet<UE.Object>(ReferenceEqualityComparer.Instance));
+            return;
+        }
+
+        if (root is UE.Component comp)
+        {
+            comp.m_IsAsset = true;
+            if (comp.m_GameObject is { } owner)
+            {
+                MarkGameObjectAsset(owner, new HashSet<UE.Object>(ReferenceEqualityComparer.Instance));
+            }
+
+            return;
+        }
+
+        root.m_IsAsset = true;
+    }
+
+    private static void MarkGameObjectAsset(UE.GameObject go, HashSet<UE.Object> visited)
+    {
+        if (!visited.Add(go))
+        {
+            return;
+        }
+
+        go.m_IsAsset = true;
+        go.m_Transform.m_IsAsset = true;
+        foreach (UE.Component component in go.m_Components)
+        {
+            component.m_IsAsset = true;
+        }
+
+        foreach (UE.Transform child in go.m_Transform.m_Children)
+        {
+            if (child.m_GameObject is { } childGo)
+            {
+                MarkGameObjectAsset(childGo, visited);
+            }
         }
     }
 
@@ -625,7 +698,7 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
             return null;
         }
 
-        shim.m_IsAsset = _materializingAsset;
+        shim.m_IsAsset = _materializingAsset || !BuiltinComponentFactory.IsComponent(info.ClassId);
         if (shim is UE.Component component && owner is not null)
         {
             component.m_GameObject = owner;
