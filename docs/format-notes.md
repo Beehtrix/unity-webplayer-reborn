@@ -539,13 +539,31 @@ header metadata.
 
 ## 8. Contents of a typical bundle
 
-These are working expectations, not guarantees.
+These are working expectations, not guarantees, except where marked confirmed.
 
-- `mainData`: the main serialized scene and asset data for the web build.
-- `sharedAssets0.asset`: assets shared between scenes.
+- `mainData`: the global managers (TagManager, InputManager, ResourceManager) **and the
+  build's first scene**. Confirmed on angry-bots (3.4.1f5: DemoControl bootstrap scene),
+  paper-moon (2.5.1f5: overlay/bootstrap scene with 9 roots) and tron (2.6.1f3: Preloader
+  bootstrap scene).
+- `level0`, `level1`, ...: the build's following scenes, one file per scene. Build scene N
+  (N >= 1) lives in the file `level(N-1)`. Confirmed on the same three bundles: each
+  bundle's legacy header `levelCount` equals 1 + the number of contiguous `levelN` files
+  (angry-bots 4 = 1 + 3, paper-moon 11 = 1 + 10, tron 2 = 1 + 1).
+- The legacy level checkpoint table (section 2.2) marks download units, not per-scene
+  sizes: checkpoint 0 ends inside/after `mainData` (+ its `sharedassets0.assets`), and
+  checkpoint 1 adds the `level0` file and its sharedassets. On paper-moon,
+  `minimumStreamedBytes` equals checkpoint 0, so the first scene runs from `mainData`
+  alone. This is the evidence that `mainData` holds build scene 0 and the `levelN` files
+  hold scenes 1..N.
+- `sharedAssets0.asset` / `sharedassetsN.assets`: assets shared per level.
 - Managed (Mono) assemblies: the game's C# DLLs, when built with Mono.
-- Streamed levels (`level0`, `level1`, ...): delivered as separate
-  `.unity3d` downloads and loaded on demand.
+- Streamed levels (`level0`, `level1`, ...): delivered as separate `.unity3d` downloads
+  and loaded on demand.
+
+Consequence for the runtime: `Application.LoadLevel(0)` loads the scene inside
+`mainData`; `Application.LoadLevel(N)` for N >= 1 loads file `level(N-1)`. Legacy web
+bundles do not store the editor scene names, so `Application.loadedLevelName` reports the
+internal file name and `LoadLevel(string)` only accepts `mainData` and `levelN`.
 
 The directory listing (section 2.5 or 4.3) is the source of truth for a given
 bundle. Do not infer contents from these names alone.

@@ -31,6 +31,10 @@ public interface IFieldHydrator
 }
 
 /// <summary>Result of loading one level (or mainData globals + scene).</summary>
+/// <param name="FileName">
+/// Internal bundle file name the scene was read from ("mainData" or "levelN"). Legacy web bundles carry no build
+/// scene names, so the runtime reports this file name in Application.loadedLevelName.
+/// </param>
 public sealed record LoadedScene(
     string FileName,
     IReadOnlyList<UnityEngine.GameObject> RootObjects,
@@ -39,7 +43,10 @@ public sealed record LoadedScene(
 
 public interface ISceneLoader
 {
-    /// <summary>Number of loadable levels (web player: mainData holds level 0, then "level1".."levelN").</summary>
+    /// <summary>
+    /// Number of loadable levels: mainData holds level 0 and the following build scenes are the files
+    /// level0.."levelN" (level N lives in file level(N-1)).
+    /// </summary>
     int LevelCount { get; }
 
     /// <summary>

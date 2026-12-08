@@ -69,7 +69,12 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
     /// <summary>Parsed SerializedFiles, in bundle order.</summary>
     public IReadOnlyList<SerializedFile> Files => _files;
 
-    /// <summary>Number of contiguous levels starting at mainData (index 0) and levelN (index N).</summary>
+    /// <summary>
+    /// Number of loadable levels. Level 0 is the scene serialized in mainData; levels 1..N are the scenes in the
+    /// contiguous bundle entries level0, level1, ... (the legacy web player layout: the first build scene ships
+    /// inside mainData so the game starts as soon as it is downloaded, and each later build scene is one levelN file).
+    /// Confirmed on angry-bots (1 + 3 files, header levelCount 4), paper-moon (1 + 10) and tron (1 + 1).
+    /// </summary>
     public int LevelCount { get; }
 
     /// <summary>Creates a loader over a bundle. A context is created from the bundle entries when <paramref name="alc"/> is null.</summary>
@@ -127,8 +132,9 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
         _alc = alc ?? new GameAssemblyLoadContext(entries);
         _tags = ReadTagNames();
 
-        int levels = 0;
-        while (FindFile(levels == 0 ? "mainData" : "level" + levels) is not null)
+        // mainData is level 0; each contiguous levelN file adds one level (file levelK is level K+1).
+        int levels = FindFile("mainData") is null ? 0 : 1;
+        while (levels > 0 && FindFile("level" + (levels - 1)) is not null)
         {
             levels++;
         }
@@ -139,8 +145,8 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
     // ---- ISceneLoader ----------------------------------------------------------------------------------------
 
     /// <summary>
-    /// Loads one level. Index 0 is mainData (global managers apply first and the level-0 scene is returned); index N
-    /// is the file named levelN. Returned behaviours are in file order and have not received lifecycle calls.
+    /// Loads one level. Index 0 is mainData (global managers apply first and that level's scene is returned); index N
+    /// is the file named level(N-1). Returned behaviours are in file order and have not received lifecycle calls.
     /// </summary>
     public LoadedScene LoadLevel(int index)
     {
@@ -149,7 +155,7 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
             throw new ArgumentOutOfRangeException(nameof(index));
         }
 
-        string name = index == 0 ? "mainData" : "level" + index;
+        string name = index == 0 ? "mainData" : "level" + (index - 1);
         SerializedFile? file = FindFile(name);
         if (file is null)
         {
@@ -160,6 +166,27 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
 
         lock (_materializeLock)
         {
+            // A level unload (LoadLevel away from a scene) destroys its materialized instances. Drop destroyed
+            // cache entries so loading a previously visited level re-creates its objects; live entries (shared
+            // assets, Resources prefab graphs) stay cached. Loading an already-live scene additively returns the
+            // same instances instead of a duplicate copy; Unity's behavior here is unknown [verify].
+            List<(SerializedFile, long)>? dead = null;
+            foreach (KeyValuePair<(SerializedFile, long), UE.Object> kv in _objects)
+            {
+                if (kv.Value.m_IsDestroyed)
+                {
+                    (dead ??= new List<(SerializedFile, long)>()).Add(kv.Key);
+                }
+            }
+
+            if (dead is not null)
+            {
+                foreach ((SerializedFile deadFile, long pathId) in dead)
+                {
+                    _objects.Remove((deadFile, pathId));
+                }
+            }
+
             bool previousAssetMode = _materializingAsset;
             _materializingAsset = false;
             try

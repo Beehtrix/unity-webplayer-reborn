@@ -517,7 +517,8 @@ public sealed class PlayerLoop
         {
             if (!TryParseLevelName(req.Name, out index))
             {
-                _diag.Error($"LoadLevel: no level named '{req.Name}' (levels are 'levelN' or an index)");
+                _diag.Error($"LoadLevel: no level named '{req.Name}' (legacy web bundles carry no build scene " +
+                            "names; use an index, 'mainData', or 'levelN' for the scene in the file of that name)");
                 return;
             }
         }
@@ -544,16 +545,30 @@ public sealed class PlayerLoop
         ActivateScene(scene, index, req.Additive, req.Additive ? "LoadLevelAdditive" : "LoadLevel");
     }
 
+    /// <summary>
+    /// Resolves a LoadLevel(string) argument to a level index. Legacy web bundles do not store the build scene
+    /// names, so the accepted names are the bundle's own: 'mainData' (level 0) and 'levelN' (the scene stored in
+    /// the file of that name, which is level N+1).
+    /// </summary>
     private static bool TryParseLevelName(string name, out int index)
     {
         string s = name.Trim();
-        if (s.StartsWith("level", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(s, "mainData", StringComparison.OrdinalIgnoreCase))
         {
-            s = s.Substring(5);
+            index = 0;
+            return true;
         }
 
-        return int.TryParse(s, System.Globalization.NumberStyles.None,
-            System.Globalization.CultureInfo.InvariantCulture, out index);
+        if (s.StartsWith("level", StringComparison.OrdinalIgnoreCase)
+            && int.TryParse(s.Substring(5), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out int file))
+        {
+            index = file + 1;
+            return true;
+        }
+
+        index = 0;
+        return false;
     }
 
     /// <summary>Runs one loop phase; anything that escapes (a fault in the shim or loop itself) is recorded, never rethrown.</summary>
