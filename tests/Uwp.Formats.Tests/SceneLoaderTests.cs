@@ -125,13 +125,14 @@ public class SceneLoaderTests
     public void AngryBotsLevel1_LineRendererComponentsAreCreated()
     {
         // Regression (#29): class 120 (LineRenderer) was skipped, so LaserScope.Update dereferenced a null renderer.
+        // The LaserScope scene ships in the file level1, which is level index 2 (mainData is 0, level0 is 1).
         string path = TestBundles.Require("angry-bots.unity3d");
 
         var hydrator = new StubHydrator();
         SceneLoader loader = Open(path, hydrator, out BundleFile bundle);
         using (bundle)
         {
-            LoadedScene scene = loader.LoadLevel(1);
+            LoadedScene scene = loader.LoadLevel(2);
             int lineRenderers = scene.RootObjects.Sum(g => g.GetComponentsInChildren<UE.LineRenderer>(true).Length);
             Assert.True(lineRenderers > 0, "level1 has LineRenderer components (LaserScope)");
             Assert.DoesNotContain(loader.Warnings, w => w.Contains("class 120"));
@@ -147,8 +148,8 @@ public class SceneLoaderTests
         SceneLoader loader = Open(path, hydrator, out BundleFile bundle);
         using (bundle)
         {
-            // mainData (level 0), level1, level2; the bundle's own level0 file is not used by the web convention.
-            Assert.Equal(3, loader.LevelCount);
+            // Level 0 is the scene inside mainData; levels 1 to 3 are the files level0, level1, level2.
+            Assert.Equal(4, loader.LevelCount);
             LoadedScene scene = loader.LoadLevel(0);
 
             UE.GameObject demo = Assert.Single(scene.RootObjects, g => g.name == "DemoControl");
@@ -351,8 +352,9 @@ public class SceneLoaderTests
 }
 
 /// <summary>
-/// Builds a minimal synthetic bundle (Game.dll + mainData + level1 + sharedassets0.assets) with a ResourceManager
+/// Builds a minimal synthetic bundle (Game.dll + mainData + level0 + sharedassets0.assets) with a ResourceManager
 /// pointing at a prefab GameObject (with child, MonoBehaviour and MeshFilter -> Mesh) for SceneLoader/Resources tests.
+/// Like a real web bundle, the second scene (level index 1) lives in the file level0.
 /// </summary>
 internal static class ResourcesFixture
 {
@@ -487,7 +489,7 @@ internal static class ResourcesFixture
         {
             ("Game.dll", BuildProbeAssembly()),
             ("mainData", BuildMainData()),
-            ("level1", BuildLevel1()),
+            ("level0", BuildLevel0()),
             ("sharedassets0.assets", BuildSharedAssets()),
         };
 
@@ -501,7 +503,7 @@ internal static class ResourcesFixture
         return Serialize(types, objects, new[] { "sharedassets0.assets" });
     }
 
-    private static byte[] BuildLevel1()
+    private static byte[] BuildLevel0()
     {
         var types = new List<TypeDef>
         {

@@ -340,6 +340,31 @@ namespace Uwp.Formats.Tests
             Assert.True(spawned.m_IsDestroyed, "object created in OnGUI was not tracked by the run");
         }
 
+        [Fact]
+        public void LoadLevel_Name_resolves_bundle_file_names_mainData_and_levelN()
+        {
+            // Legacy web bundles carry no build scene names; the accepted names are the bundle's own
+            // ('mainData' is level 0, file levelN holds level N+1).
+            Isolate();
+            var loaded = new System.Collections.Generic.List<int>();
+            var loop = new PlayerLoop();
+            loop.Boot(new FakeSceneLoader(4, index => { loaded.Add(index); return Scene("level" + index); }), 0);
+            Assert.Equal(new[] { 0 }, loaded); // boot loads level 0
+
+            Application.LoadLevel("level0");
+            loop.Step();
+            Assert.Equal(new[] { 0, 1 }, loaded); // the scene stored in the file level0
+
+            Application.LoadLevel("mainData");
+            loop.Step();
+            Assert.Equal(new[] { 0, 1, 0 }, loaded);
+
+            Application.LoadLevel("no-such-scene");
+            loop.Step();
+            Assert.Equal(new[] { 0, 1, 0 }, loaded); // unknown name: request refused, level unchanged
+            Assert.Equal(0, loop.Report().CurrentLevel);
+        }
+
         [SkippableTheory]
         [InlineData("angry-bots.unity3d")]
         [InlineData("lego-star-wars-yoda-chronicles.unity3d")]

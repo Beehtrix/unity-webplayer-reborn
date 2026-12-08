@@ -539,21 +539,37 @@ header metadata.
 
 ## 8. Contents of a typical bundle
 
-These are working expectations, not guarantees.
+These are working expectations, not guarantees, except where marked confirmed.
 
-- `mainData`: global managers (TagManager, InputManager, ResourceManager). [verify] In some builds it
-  also holds a few GameObjects. The reader currently materializes mainData as level 0; whether that
-  is correct for multi-scene bundles is tracked in #85 and is unconfirmed.
-- `sharedAssets0.assets`: assets shared between scenes.
+- `mainData`: the global managers (TagManager, InputManager, ResourceManager) **and the
+  build's first scene**. Confirmed on angry-bots (3.4.1f5: DemoControl bootstrap scene),
+  paper-moon (2.5.1f5: overlay/bootstrap scene with 9 roots) and tron (2.6.1f3: Preloader
+  bootstrap scene).
+- `level0`, `level1`, ...: the build's following scenes, one file per scene. Build scene N
+  (N >= 1) lives in the file `level(N-1)`. Confirmed on the same three bundles: each
+  bundle's legacy header `levelCount` equals 1 + the number of contiguous `levelN` files
+  (angry-bots 4 = 1 + 3, paper-moon 11 = 1 + 10, tron 2 = 1 + 1).
+- The legacy level checkpoint table (section 2.2) marks download units, not per-scene
+  sizes: checkpoint 0 ends inside/after `mainData` (+ its `sharedassets0.assets`), and
+  checkpoint 1 adds the `level0` file and its sharedassets. On paper-moon,
+  `minimumStreamedBytes` equals checkpoint 0, so the first scene runs from `mainData`
+  alone. This is the evidence that `mainData` holds build scene 0 and the `levelN` files
+  hold scenes 1..N.
+- `sharedAssets0.asset` / `sharedassetsN.assets`: assets shared per level.
 - Managed (Mono) assemblies: the game's C# DLLs, when built with Mono.
-- Scene payloads (`level0`, `level1`, ...): scenes by build index, delivered as separate
-  `.unity3d` downloads and loaded on demand.
+- Streamed levels (`level0`, `level1`, ...): delivered as separate `.unity3d` downloads
+  and loaded on demand.
+
+Consequence for the runtime: `Application.LoadLevel(0)` loads the scene inside
+`mainData`; `Application.LoadLevel(N)` for N >= 1 loads file `level(N-1)`. Legacy web
+bundles do not store the editor scene names, so `Application.loadedLevelName` reports the
+internal file name and `LoadLevel(string)` only accepts `mainData` and `levelN`.
 
 The legacy header `levelCount` (section 2.1) counts the size-table entries and, in the sample
 bundles, equals the number of serialized scene payloads including `mainData`: `angry-bots`
 ships `mainData` + `level0`..`level2` with `levelCount` 4, `paper-moon` ships `mainData` +
-`level0`..`level9` with `levelCount` 11. It is not a count of scenes that can be loaded by
-build index.
+`level0`..`level9` with `levelCount` 11. With `mainData` as build scene 0 (above), this is also
+the number of scenes loadable by build index.
 
 A Unity 3.5 single-scene build may ship its only scene under the player build name instead of
 `mainData`/`levelN`: `i.cdn.turner.com .../village.unity3d` (3.5.7f6) contains
