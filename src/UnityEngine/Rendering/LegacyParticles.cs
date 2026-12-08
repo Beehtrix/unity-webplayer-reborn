@@ -2,7 +2,7 @@
 //
 // Stored state only. The shim does not simulate or draw legacy particles, so values a game sets are kept and read
 // back but do not move anything. Member names and types come from the ParticleAnimator TypeTree (class 12) of
-// testdata/www.kongregate.com__boxgame.unity3d (Unity 3.2.0f4); see docs/format-notes.md, section 9c.
+// testdata/www.kongregate.com__boxgame.unity3d (Unity 3.2.0f4); see docs/format-notes.md, section 9d.
 
 using System;
 
