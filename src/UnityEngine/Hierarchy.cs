@@ -31,6 +31,7 @@ namespace UnityEngine
     public partial class GUIElement : Behaviour { }
     public partial class GUIText : GUIElement { }
     public partial class GUITexture : GUIElement { }
+    public partial class TextMesh : Component { }
     public partial class GUILayer : Behaviour { }
     public partial class Skybox : Behaviour { }
     public partial class LightProbeGroup : Component { }
