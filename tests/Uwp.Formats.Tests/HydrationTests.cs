@@ -512,21 +512,7 @@ public class HydrationTests
         public UnityEngine.Object? Resolve(SerializedFile from, PPtr pptr) => throw new InvalidOperationException("boom");
     }
 
-    // ---- Opt-in real-bundle check (no-op when testdata/ is missing) -----------------------------------
-
-    private static string? FindBundle(string name)
-    {
-        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "testdata", name);
-            if (File.Exists(candidate))
-            {
-                return candidate;
-            }
-        }
-
-        return null;
-    }
+    // ---- Real-bundle check (skipped when testdata/ is missing) -----------------------------------------
 
     private sealed class NullResolver : IObjectResolver
     {
@@ -539,18 +525,14 @@ public class HydrationTests
         }
     }
 
-    [Theory]
+    [SkippableTheory]
     [InlineData("slender-eight-pages.unity3d")]
     [InlineData("angry-bots.unity3d")]
     [InlineData("lego-star-wars-yoda-chronicles.unity3d")]
     [InlineData("tropical-skiing.unity3d")]
     public void RealBundle_MonoBehavioursHydrateFromTypeTrees(string bundleName)
     {
-        string? path = FindBundle(bundleName);
-        if (path is null)
-        {
-            return;
-        }
+        string path = TestBundles.Require(bundleName);
 
         byte[] bytes = File.ReadAllBytes(path);
         using BundleFile bundle = BundleReader.Read(new MemoryStream(bytes));

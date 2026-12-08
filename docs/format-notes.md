@@ -1,8 +1,8 @@
 # Unity `.unity3d` container format: clean-room specification
 
-Status: working specification for milestone M0 (container parser) in
-`roadmap.md`. Covers the bundle container only. The serialized-file layer
-(M1) is a placeholder at the end.
+Working specification. Sections 1 to 7 cover the bundle container and are tested
+against sample bundles. Section 9 covers the serialized-file layer. Items marked
+`[verify]` are not confirmed yet.
 
 ## 0. Clean-room statement and conventions
 
@@ -469,7 +469,7 @@ Validation:
 - `compressedSize` and `uncompressedSize` are checked against the file for
   data blocks: the block's on-disk range must stay inside the file.
 - For codec None, `compressedSize == uncompressedSize`.
-- Robustness recommendation (not a format rule): if a block's
+- Defensive recommendation (not a format rule): if a block's
   `compressedSize == uncompressedSize` and its codec is not None, the reader
   should try the declared codec first, and only treat the block as raw if
   decoding fails and the raw bytes match the expected size. `[verify]` how
@@ -477,7 +477,7 @@ Validation:
 
 ---
 
-## 6. Reader algorithm (M0 summary)
+## 6. Reader algorithm (summary)
 
 1. Read the signature (C-string) and version (u32 BE).
 2. Pick the layout (section 1.2).
@@ -533,18 +533,17 @@ bundle. Do not infer contents from these names alone.
 
 ---
 
-## 9. Serialized side (M1 placeholder)
+## 9. Serialized side
 
 Nodes flagged as serialized files (`0x04`, `[verify]`) hold Unity's
-SerializedFile format. This is out of scope for M0. For M1 the open items are:
+SerializedFile format, read by `src/Uwp.Formats/Serialized/`. The reader
+handles format versions 6 to 22, legacy recursive and blob type trees, object
+tables, and externals. Versions 6, 8 and 9 are checked against real bundles;
+newer versions are written from documentation and still need samples.
 
-- Versioned serialized files with type trees. Object tables map object IDs to
-  typed objects (meshes, textures, audio, MonoBehaviour scripts).
-- Some older engine versions write files without full type trees in some
-  places. Confirm which versions omit type trees, and how the reference
-  projects handle the missing information.
-- The most complete per-version type database available is in AssetRipper.
-  Use it for cross-checking, not as code to copy.
+All files seen so far carry type trees. If a sample without type trees turns
+up, its layout will need a per-version type database. AssetRipper has the most
+complete one; use it for cross-checking, not as code to copy.
 
 ---
 
@@ -565,20 +564,20 @@ the SerializedFile format version.
 
 | Bundle era | Container | Typical SerializedFile format | Mono profile | Shim profile |
 |---|---|---|---|---|
-| 2.x (2.5–2.6) | `UnityWeb` v1–v2 | 6–8 | .NET 2.0 subset (`mscorlib` 2.0) | `unity2` |
-| 3.0–3.5 | `UnityWeb`/`UnityRaw` v2–v3 | 8–9 | .NET 2.0/3.5 (`mscorlib` 2.0) | `unity3` |
-| 4.0–4.7 | `UnityWeb`/`UnityRaw` v3 | 9–15 | .NET 2.0/3.5 | `unity4` |
-| 5.0–5.3 (last web player era) | `UnityWeb` v3 or `UnityFS` v6 | 14–17 | .NET 3.5 | `unity5` |
+| 2.x (2.5 to 2.6) | `UnityWeb` v1 to v2 | 6 to 8 | .NET 2.0 subset (`mscorlib` 2.0) | `unity2` |
+| 3.0 to 3.5 | `UnityWeb`/`UnityRaw` v2 to v3 | 8 to 9 | .NET 2.0/3.5 (`mscorlib` 2.0) | `unity3` |
+| 4.0 to 4.7 | `UnityWeb`/`UnityRaw` v3 | 9 to 15 | .NET 2.0/3.5 | `unity4` |
+| 5.0 to 5.3 (last web player era) | `UnityWeb` v3 or `UnityFS` v6 | 14 to 17 | .NET 3.5 | `unity5` |
 
 These ranges are `[verify]` against real samples (section 10). What routing
 decides:
 
 1. Which container reader to use. This is decided by the signature and the
-   version (M0, already implemented).
+   version.
 2. How the SerializedFile header and type metadata are parsed. This is decided
-   by the format version, not the Unity version (M1).
-3. Which `UnityEngine` shim API surface is exposed to the game's assemblies
-   (M2). API members were added, removed, or changed behavior between majors.
+   by the format version, not the Unity version.
+3. Which `UnityEngine` shim API surface is exposed to the game's assemblies.
+   API members were added, removed, or changed behavior between majors.
    Examples: `GUITexture`/`GUIText` were deprecated in 5.x, `Application.LoadLevel`
    gained async variants, and `Object` null semantics stayed the same. The
    `uwp api-audit` output per bundle feeds this decision.
@@ -597,7 +596,7 @@ warning.
 - Legacy header `unityVersion` is a placeholder (`2.x.x`/`3.x.x`). Route on `unityRevision` (§9a). SerializedFile v6 has no version string.
 - SerializedFile < 13: the object record's `typeId` is the **class id** (scripts use negative ids, e.g. -1, -14), not a type-table index. v<9 metadata sits at `fileSize - metadataSize`, with the endian byte first.
 - Childless non-primitive TypeTree nodes (empty `GameManager`/`LevelGameManager` roots) occur and must be read as empty structs.
-- Q3–Q8 are still open: no UnityFS or flagged samples yet.
+- Q3 to Q8 are still open: no UnityFS or flagged samples yet.
 
 Each item is tied to a sample bundle.
 
@@ -620,7 +619,7 @@ Each item is tied to a sample bundle.
 8. **Raw blocks with a compressing codec (section 5.4):** Measure how often it
    happens.
 
-Sample list needed from the maintainer, per the roadmap: at least 3 real
+Sample list needed from the maintainer: at least 3 real
 bundles from different Unity versions. Name the expected versions and signatures
 for each.
 

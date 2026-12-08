@@ -163,20 +163,6 @@ namespace Uwp.Formats.Tests
         private static LoadedScene Scene(string file, params MonoBehaviour[] behaviours) =>
             new LoadedScene(file, new GameObject[0], behaviours, new string[0]);
 
-        private static string? FindBundle(string name)
-        {
-            for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-            {
-                string candidate = Path.Combine(dir.FullName, "testdata", name);
-                if (File.Exists(candidate))
-                {
-                    return candidate;
-                }
-            }
-
-            return null;
-        }
-
         [Fact]
         public void Boot_RejectsOutOfRangeLevel()
         {
@@ -324,18 +310,14 @@ namespace Uwp.Formats.Tests
             Assert.Equal(1, loop.Report().CurrentLevel);
         }
 
-        [Theory]
+        [SkippableTheory]
         [InlineData("angry-bots.unity3d")]
         [InlineData("lego-star-wars-yoda-chronicles.unity3d")]
         [InlineData("slender-eight-pages.unity3d")]
         [InlineData("tropical-skiing.unity3d")]
         public void RunHeadless_CompletesSixtyFramesOnRealBundle(string bundle)
         {
-            string? path = FindBundle(bundle);
-            if (path is null)
-            {
-                return;
-            }
+            string path = TestBundles.Require(bundle);
 
             var stdout = new StringWriter();
             var stderr = new StringWriter();

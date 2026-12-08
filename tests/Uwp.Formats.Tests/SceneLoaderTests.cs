@@ -21,24 +21,10 @@ internal sealed class StubHydrator : IFieldHydrator
 }
 
 /// <summary>
-/// Scene loader checks against the real bundles in testdata/. Every case is a no-op when its bundle is absent.
+/// Scene loader checks against the real bundles in testdata/. Real-bundle cases are skipped when their bundle is absent.
 /// </summary>
 public class SceneLoaderTests
 {
-    private static string? FindBundle(string name)
-    {
-        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "testdata", name);
-            if (File.Exists(candidate))
-            {
-                return candidate;
-            }
-        }
-
-        return null;
-    }
-
     private static SceneLoader Open(string path, StubHydrator hydrator, out BundleFile bundle)
     {
         bundle = BundleReader.Open(path);
@@ -57,14 +43,10 @@ public class SceneLoaderTests
         }
     }
 
-    [Fact]
+    [SkippableFact]
     public void SlenderLevel0_BuildsHierarchyAndBuiltins()
     {
-        string? path = FindBundle("slender-eight-pages.unity3d");
-        if (path is null)
-        {
-            return;
-        }
+        string path = TestBundles.Require("slender-eight-pages.unity3d");
 
         var hydrator = new StubHydrator();
         SceneLoader loader = Open(path, hydrator, out BundleFile bundle);
@@ -100,14 +82,27 @@ public class SceneLoaderTests
         }
     }
 
-    [Fact]
+    [SkippableFact]
+    public void AngryBotsLevel1_LineRendererComponentsAreCreated()
+    {
+        // Regression (#29): class 120 (LineRenderer) was skipped, so LaserScope.Update dereferenced a null renderer.
+        string path = TestBundles.Require("angry-bots.unity3d");
+
+        var hydrator = new StubHydrator();
+        SceneLoader loader = Open(path, hydrator, out BundleFile bundle);
+        using (bundle)
+        {
+            LoadedScene scene = loader.LoadLevel(1);
+            int lineRenderers = scene.RootObjects.Sum(g => g.GetComponentsInChildren<UE.LineRenderer>(true).Length);
+            Assert.True(lineRenderers > 0, "level1 has LineRenderer components (LaserScope)");
+            Assert.DoesNotContain(loader.Warnings, w => w.Contains("class 120"));
+        }
+    }
+
+    [SkippableFact]
     public void AngryBotsMainData_RootsAndScripts()
     {
-        string? path = FindBundle("angry-bots.unity3d");
-        if (path is null)
-        {
-            return;
-        }
+        string path = TestBundles.Require("angry-bots.unity3d");
 
         var hydrator = new StubHydrator();
         SceneLoader loader = Open(path, hydrator, out BundleFile bundle);
@@ -134,18 +129,14 @@ public class SceneLoaderTests
         }
     }
 
-    [Theory]
+    [SkippableTheory]
     [InlineData("tropical-skiing.unity3d")]
     [InlineData("angry-bots.unity3d")]
     [InlineData("lego-star-wars-yoda-chronicles.unity3d")]
     [InlineData("slender-eight-pages.unity3d")]
     public void EveryLevel_LoadsWithoutThrowing(string bundleName)
     {
-        string? path = FindBundle(bundleName);
-        if (path is null)
-        {
-            return;
-        }
+        string path = TestBundles.Require(bundleName);
 
         var hydrator = new StubHydrator();
         SceneLoader loader = Open(path, hydrator, out BundleFile bundle);

@@ -21,6 +21,8 @@ internal static class BuiltinComponentFactory
     private const int ClassAnimation = 111;
     private const int ClassCapsuleCollider = 136;
     private const int ClassSphereCollider = 135;
+    private const int ClassLineRenderer = 120;
+    private const int ClassPhysicMaterial = 134;
 
     private sealed record Spec(Func<UE.Object> Create, bool IsComponent, (string Raw, string Member)[] Fields);
 
@@ -48,6 +50,8 @@ internal static class BuiltinComponentFactory
         [65] = "BoxCollider",
         [ClassSphereCollider] = "SphereCollider",
         [ClassCapsuleCollider] = "CapsuleCollider",
+        [ClassLineRenderer] = "LineRenderer",
+        [ClassPhysicMaterial] = "PhysicMaterial",
         [81] = "AudioListener",
         [82] = "AudioSource",
     };
@@ -86,6 +90,28 @@ internal static class BuiltinComponentFactory
         {
             // Direct field write: the enabled setter would run lifecycle hooks.
             behaviour.m_Enabled = TreeValues.Bool(TreeValues.Get(raw, "m_Enabled"), true);
+        }
+        else if (shim is UE.Renderer renderer && TreeValues.Get(raw, "m_Enabled") is { } rendererEnabled)
+        {
+            // Renderer is a Component, not a Behaviour, but it serializes m_Enabled too.
+            renderer.enabled = TreeValues.Bool(rendererEnabled, true);
+        }
+
+        if (shim is UE.LineRenderer line)
+        {
+            line.useWorldSpace = TreeValues.Bool(TreeValues.Get(raw, "m_UseWorldSpace"), true);
+            List<object?> positions = TreeValues.Items(TreeValues.Get(raw, "m_Positions"));
+            line.SetVertexCount(positions.Count);
+            for (int i = 0; i < positions.Count; i++)
+            {
+                if (positions[i] is IDictionary<string, object?> p)
+                {
+                    line.SetPosition(i, new UE.Vector3(
+                        TreeValues.Float(TreeValues.Get(p, "x")),
+                        TreeValues.Float(TreeValues.Get(p, "y")),
+                        TreeValues.Float(TreeValues.Get(p, "z"))));
+                }
+            }
         }
 
         switch (classId)
@@ -165,6 +191,9 @@ internal static class BuiltinComponentFactory
         Component(FA.ClassId.GUIText, () => new UE.GUIText(),
             ("m_Text", "text"), ("m_Font", "font"), ("m_FontSize", "fontSize"), ("m_Color", "color"),
             ("m_PixelOffset", "pixelOffset"), ("m_Alignment", "alignment"), ("m_Anchor", "anchor"));
+        Component(ClassLineRenderer, () => new UE.LineRenderer(), ("m_CastShadows", "castShadows"), ("m_ReceiveShadows", "receiveShadows"), ("m_Materials", "sharedMaterials"));
+        Asset(ClassPhysicMaterial, () => new UE.PhysicMaterial(),
+            ("m_DynamicFriction", "dynamicFriction"), ("m_StaticFriction", "staticFriction"), ("m_Bounciness", "bounciness"));
 
         Asset(FA.ClassId.Texture2D, () => new UE.Texture2D(1, 1));
         Asset(FA.ClassId.Material, () => new UE.Material(new UE.Shader()));
