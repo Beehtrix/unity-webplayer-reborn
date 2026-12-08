@@ -74,13 +74,28 @@ namespace UnityEngine
         public int subMeshCount
         {
             get { return _submeshes.Count; }
+            set
+            {
+                if (value < 0) throw new ArgumentOutOfRangeException("value");
+                while (_submeshes.Count > value)
+                {
+                    _submeshes.RemoveAt(_submeshes.Count - 1);
+                    _stripSources.Remove(_submeshes.Count);
+                }
+                while (_submeshes.Count < value) _submeshes.Add(new int[0]);
+                _boundsSet = false;
+            }
         }
 
         /// <summary>Triangle indices of submesh 0.</summary>
         public int[] triangles
         {
-            get { return GetTriangles(0); }
-            set { SetTriangles(value, 0); }
+            get { return _submeshes.Count == 0 ? new int[0] : GetTriangles(0); }
+            set
+            {
+                if (_submeshes.Count == 0) _submeshes.Add(new int[0]);
+                SetTriangles(value, 0);
+            }
         }
 
         public Bounds bounds
@@ -370,6 +385,11 @@ namespace UnityEngine
             }
             set { _instance = value; }
         }
+
+        internal Mesh EffectiveMesh
+        {
+            get { return _instance ?? _shared; }
+        }
     }
 
     public partial class Renderer : Component
@@ -470,7 +490,7 @@ namespace UnityEngine
         internal override Mesh BoundsMesh()
         {
             MeshFilter filter = GetComponent<MeshFilter>();
-            return filter == null ? null : filter.sharedMesh;
+            return filter == null ? null : filter.EffectiveMesh;
         }
     }
 

@@ -165,7 +165,7 @@ namespace UnityEngine.Internal
     {
         internal static void Wake(MonoBehaviour mb)
         {
-            if (mb.m_IsDestroyed) return;
+            if (mb.m_IsDestroyed || mb.m_IsAsset) return;
             if (!mb.m_Awake)
             {
                 mb.m_Awake = true;

@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using Uwp.Formats.Assets;
 using Uwp.Formats.Serialized;
 using FA = Uwp.Formats.Assets;
 using UE = UnityEngine;
@@ -21,8 +22,27 @@ internal static class BuiltinComponentFactory
     private const int ClassAnimation = 111;
     private const int ClassCapsuleCollider = 136;
     private const int ClassSphereCollider = 135;
+    private const int ClassBehaviour = 124;
     private const int ClassLineRenderer = 120;
+    private const int ClassSkinnedMeshRenderer = 137;
     private const int ClassPhysicMaterial = 134;
+    private const int ClassAnimator = 95;
+
+    /// <summary>
+    /// Built-in classes the player has no simulation for (particles, terrain colliders, reverb zones, light probes).
+    /// They are dropped silently: they are expected in game content, not loader failures. Names were confirmed from
+    /// the type tree root of the sample bundles.
+    /// </summary>
+    private static readonly HashSet<int> s_quiet = new()
+    {
+        12,  // ParticleAnimator
+        15,  // EllipsoidParticleEmitter
+        26,  // ParticleRenderer
+        154, // TerrainCollider
+        167, // AudioReverbZone
+        205, // LODGroup
+        220, // LightProbeGroup
+    };
 
     private sealed record Spec(Func<UE.Object> Create, bool IsComponent, (string Raw, string Member)[] Fields);
 
@@ -50,14 +70,20 @@ internal static class BuiltinComponentFactory
         [65] = "BoxCollider",
         [ClassSphereCollider] = "SphereCollider",
         [ClassCapsuleCollider] = "CapsuleCollider",
-        [ClassLineRenderer] = "LineRenderer",
-        [ClassPhysicMaterial] = "PhysicMaterial",
         [81] = "AudioListener",
         [82] = "AudioSource",
+        [ClassBehaviour] = "Behaviour",
+        [ClassLineRenderer] = "LineRenderer",
+        [ClassSkinnedMeshRenderer] = "SkinnedMeshRenderer",
+        [ClassPhysicMaterial] = "PhysicMaterial",
+        [ClassAnimator] = "Animator",
     };
 
     /// <summary>True when the class is a built-in this factory can create.</summary>
     public static bool IsKnown(int classId) => s_specs.ContainsKey(classId);
+
+    /// <summary>True when the class is a known engine component the player deliberately does not simulate.</summary>
+    public static bool IsQuiet(int classId) => s_quiet.Contains(classId);
 
     /// <summary>True for built-in components (attached to a GameObject through m_GameObject).</summary>
     public static bool IsComponent(int classId) => s_specs.TryGetValue(classId, out Spec? s) && s.IsComponent;
@@ -112,6 +138,29 @@ internal static class BuiltinComponentFactory
                         TreeValues.Float(TreeValues.Get(p, "z"))));
                 }
             }
+
+            if (TreeValues.Get(raw, "m_Parameters") is IDictionary<string, object?> lineParams)
+            {
+                if (TreeValues.Get(lineParams, "startWidth") is { } sw)
+                {
+                    line.startWidth = TreeValues.Float(sw);
+                }
+
+                if (TreeValues.Get(lineParams, "endWidth") is { } ew)
+                {
+                    line.endWidth = TreeValues.Float(ew);
+                }
+
+                if (binder.TryConvert(TreeValues.Get(lineParams, "m_StartColor"), typeof(UE.Color), out object? sc))
+                {
+                    line.startColor = (UE.Color)sc!;
+                }
+
+                if (binder.TryConvert(TreeValues.Get(lineParams, "m_EndColor"), typeof(UE.Color), out object? ec))
+                {
+                    line.endColor = (UE.Color)ec!;
+                }
+            }
         }
 
         switch (classId)
@@ -164,7 +213,15 @@ internal static class BuiltinComponentFactory
             ("m_Type", "type"), ("m_Color", "color"), ("m_Intensity", "intensity"), ("m_Range", "range"), ("m_SpotAngle", "spotAngle"));
         Component(FA.ClassId.MeshRenderer, () => new UE.MeshRenderer(),
             ("m_CastShadows", "castShadows"), ("m_ReceiveShadows", "receiveShadows"), ("m_Materials", "sharedMaterials"));
-        Component(FA.ClassId.MeshFilter, () => new UE.MeshFilter(), ("m_Mesh", "mesh"));
+        Component(ClassSkinnedMeshRenderer, () => new UE.SkinnedMeshRenderer(),
+            ("m_CastShadows", "castShadows"), ("m_ReceiveShadows", "receiveShadows"),
+            ("m_Materials", "sharedMaterials"), ("m_Mesh", "sharedMesh"));
+        Component(ClassLineRenderer, () => new UE.LineRenderer(),
+            ("m_CastShadows", "castShadows"), ("m_ReceiveShadows", "receiveShadows"), ("m_Materials", "sharedMaterials"));
+        Component(ClassBehaviour, () => new UE.Behaviour());
+        Component(ClassAnimator, () => new UE.Animator(),
+            ("m_Controller", "runtimeAnimatorController"), ("m_ApplyRootMotion", "applyRootMotion"));
+        Component(FA.ClassId.MeshFilter, () => new UE.MeshFilter(), ("m_Mesh", "sharedMesh"));
         Component(54, () => new UE.Rigidbody(),
             ("m_Mass", "mass"), ("m_Drag", "drag"), ("m_AngularDrag", "angularDrag"),
             ("m_UseGravity", "useGravity"), ("m_IsKinematic", "isKinematic"));
@@ -191,9 +248,6 @@ internal static class BuiltinComponentFactory
         Component(FA.ClassId.GUIText, () => new UE.GUIText(),
             ("m_Text", "text"), ("m_Font", "font"), ("m_FontSize", "fontSize"), ("m_Color", "color"),
             ("m_PixelOffset", "pixelOffset"), ("m_Alignment", "alignment"), ("m_Anchor", "anchor"));
-        Component(ClassLineRenderer, () => new UE.LineRenderer(), ("m_CastShadows", "castShadows"), ("m_ReceiveShadows", "receiveShadows"), ("m_Materials", "sharedMaterials"));
-        Asset(ClassPhysicMaterial, () => new UE.PhysicMaterial(),
-            ("m_DynamicFriction", "dynamicFriction"), ("m_StaticFriction", "staticFriction"), ("m_Bounciness", "bounciness"));
 
         Asset(FA.ClassId.Texture2D, () => new UE.Texture2D(1, 1));
         Asset(FA.ClassId.Material, () => new UE.Material(new UE.Shader()));
@@ -203,6 +257,8 @@ internal static class BuiltinComponentFactory
         Asset(ClassAnimationClip, () => new UE.AnimationClip());
         Asset(FA.ClassId.AudioClip, () => new UE.AudioClip());
         Asset(FA.ClassId.Font, () => new UE.Font(), ("m_FontSize", "fontSize"));
+        Asset(ClassPhysicMaterial, () => new UE.PhysicMaterial(),
+            ("m_DynamicFriction", "dynamicFriction"), ("m_StaticFriction", "staticFriction"), ("m_Bounciness", "bounciness"));
         return m;
     }
 
@@ -213,60 +269,101 @@ internal static class BuiltinComponentFactory
         int width = TreeValues.Int(TreeValues.Get(raw, "m_Width"));
         int height = TreeValues.Int(TreeValues.Get(raw, "m_Height"));
         int format = TreeValues.Int(TreeValues.Get(raw, "m_TextureFormat"));
-        if (width <= 0 || height <= 0)
+        if (width <= 0 || height <= 0 || (long)width * height * 4 > Array.MaxLength)
         {
-            binder.Report("texture:size", "Texture2D with empty size skipped");
+            binder.Report("texture:size", "Texture2D with invalid or oversized dimensions skipped");
             return null;
         }
 
         return new UE.Texture2D(width, height, ShimFormat(format) ?? UE.TextureFormat.RGBA32, false);
     }
 
-    /// <summary>Maps Unity TextureFormat ids to the shim enum. Only the uncompressed formats we decode are named.</summary>
+    /// <summary>Maps Unity TextureFormat ids to the shim enum. Formats the codec does not decode keep the RGBA32 default.</summary>
     private static UE.TextureFormat? ShimFormat(int unityId) => unityId switch
     {
         1 => UE.TextureFormat.Alpha8,
         3 => UE.TextureFormat.RGB24,
         4 => UE.TextureFormat.RGBA32,
         5 => UE.TextureFormat.ARGB32,
+        7 => UE.TextureFormat.RGB565,
+        10 => UE.TextureFormat.DXT1,
+        12 => UE.TextureFormat.DXT5,
+        14 => UE.TextureFormat.BGRA32,
         _ => null,
     };
+
+    /// <summary>StreamingInfo / StreamData {path, offset, size} as read from the TypeTree.</summary>
+    private static StreamInfo? ReadStreamInfo(object? v)
+    {
+        if (v is not IDictionary<string, object?> d)
+        {
+            return null;
+        }
+
+        TreeValues.TryDouble(TreeValues.Get(d, "offset"), out double offset);
+        TreeValues.TryDouble(TreeValues.Get(d, "size"), out double size);
+        return new StreamInfo(TreeValues.Str(TreeValues.Get(d, "path")) ?? string.Empty, (long)offset, (long)size);
+    }
 
     private static void PopulateTexture(UE.Texture2D texture, TypeTreeObject raw, ValueBinder binder)
     {
         int format = TreeValues.Int(TreeValues.Get(raw, "m_TextureFormat"));
-        byte[] data = TreeValues.Bytes(TreeValues.Get(raw, "image data"));
-        if (data.Length == 0)
-        {
-            binder.Report("texture:stream", "Texture2D image data is streamed (.resS) and not loaded; texture left blank");
-            return;
-        }
-
-        int bpp = format switch { 1 => 1, 3 => 3, 4 => 4, 5 => 4, _ => 0 };
-        if (bpp == 0)
+        int w = texture.width, h = texture.height;
+        if (!TextureCodec.IsSupported(format))
         {
             binder.Report($"texture:format:{format}", $"Texture2D format {format} is not decoded; texture left blank");
             return;
         }
 
-        int count = texture.width * texture.height;
-        if (data.Length < count * bpp)
+        byte[] data = TreeValues.Bytes(TreeValues.Get(raw, "image data"));
+        if (data.Length == 0)
         {
-            binder.Report("texture:short", "Texture2D image data shorter than width*height; texture left blank");
+            StreamInfo? stream = ReadStreamInfo(TreeValues.Get(raw, "m_StreamData"));
+            byte[]? streamed = stream is { Size: > 0 } && binder.StreamReader is not null
+                ? binder.StreamReader(stream)
+                : null;
+            if (streamed is null)
+            {
+                binder.Report("texture:stream", "Texture2D image data is streamed (.resS) and the stream is missing; texture left blank");
+                return;
+            }
+
+            data = streamed;
+        }
+
+        int need = TextureCodec.LevelByteSize(format, w, h);
+        if (need <= 0)
+        {
+            binder.Report("texture:size", "Texture2D size exceeds supported limits; texture left blank");
             return;
         }
 
-        var pixels = new UE.Color[count];
-        for (int i = 0; i < count; i++)
+        if (data.Length < need)
         {
-            int o = i * bpp;
-            pixels[i] = format switch
-            {
-                4 => new UE.Color(data[o] / 255f, data[o + 1] / 255f, data[o + 2] / 255f, data[o + 3] / 255f),
-                5 => new UE.Color(data[o + 1] / 255f, data[o + 2] / 255f, data[o + 3] / 255f, data[o] / 255f),
-                3 => new UE.Color(data[o] / 255f, data[o + 1] / 255f, data[o + 2] / 255f, 1f),
-                _ => new UE.Color(1f, 1f, 1f, data[o] / 255f),
-            };
+            binder.Report("texture:short", "Texture2D image data shorter than its top mip; texture left blank");
+            return;
+        }
+
+        byte[] top = data.Length == need ? data : data[..need];
+        if (TextureCodec.IsBlockCompressed(format))
+        {
+            // Kept verbatim so the renderer can upload the compressed blocks without a CPU round trip.
+            texture.RawData = top;
+            texture.RawFormat = format;
+        }
+
+        byte[]? rgba = TextureCodec.DecodeRgba(format, w, h, top);
+        if (rgba is null)
+        {
+            binder.Report("texture:decode", "Texture2D pixels could not be decoded; texture left blank");
+            return;
+        }
+
+        var pixels = new UE.Color[w * h];
+        for (int i = 0; i < pixels.Length; i++)
+        {
+            int o = i * 4;
+            pixels[i] = new UE.Color(rgba[o] / 255f, rgba[o + 1] / 255f, rgba[o + 2] / 255f, rgba[o + 3] / 255f);
         }
 
         texture.SetPixels(pixels);
@@ -280,9 +377,8 @@ internal static class BuiltinComponentFactory
         UE.Shader? shader = binder.Resolve(shaderRef) as UE.Shader;
         if (shader is null)
         {
-            // Built-in shaders live in the external resources file, which the bundle does not carry. Fall back to a
-            // placeholder so the material still exists; the shader name is unknown without the built-in table.
-            binder.Report("material:shader", "material shader is external or missing; using placeholder shader");
+            // Built-in shaders come from the engine's 'unity default resources', which the bundle does not carry, so the
+            // shader name is unknown here. The placeholder keeps the material alive; its properties are still bound.
             shader = UE.Shader.Find("Diffuse") ?? new UE.Shader();
         }
 
@@ -334,12 +430,100 @@ internal static class BuiltinComponentFactory
 
     // ---- Mesh ------------------------------------------------------------------------------------------------
 
-    /// <summary>Legacy flat-array meshes only; modern VertexData/IndexBuffer geometry is not decoded yet.</summary>
+    /// <summary>
+    /// Modern meshes decode m_VertexData channels and m_IndexBuffer; legacy meshes take the flat top-level arrays.
+    /// </summary>
     private static void PopulateMesh(UE.Mesh mesh, TypeTreeObject raw, ValueBinder binder)
     {
-        binder.Set(mesh, "vertices", TreeValues.Get(raw, "m_Vertices"));
-        binder.Set(mesh, "normals", TreeValues.Get(raw, "m_Normals"));
-        binder.Set(mesh, "uv", TreeValues.Get(raw, "m_UV0") ?? TreeValues.Get(raw, "m_UV"));
-        binder.Set(mesh, "triangles", TreeValues.Get(raw, "m_Triangles") ?? TreeValues.Get(raw, "m_Indices"));
+        var warnings = new List<string>();
+        MeshGeometry? geo = MeshGeometry.TryDecode(raw, warnings);
+        foreach (string w in warnings)
+        {
+            binder.Report("mesh:" + w, w);
+        }
+
+        if (geo is null)
+        {
+            binder.Set(mesh, "vertices", TreeValues.Get(raw, "m_Vertices"));
+            binder.Set(mesh, "normals", TreeValues.Get(raw, "m_Normals"));
+            binder.Set(mesh, "uv", TreeValues.Get(raw, "m_UV0") ?? TreeValues.Get(raw, "m_UV"));
+            binder.Set(mesh, "triangles", TreeValues.Get(raw, "m_Triangles") ?? TreeValues.Get(raw, "m_Indices"));
+            return;
+        }
+
+        if (geo.Positions is not null)
+        {
+            mesh.vertices = ToVector3(geo.Positions);
+        }
+
+        if (geo.Normals is not null)
+        {
+            mesh.normals = ToVector3(geo.Normals);
+        }
+
+        if (geo.Tangents is not null)
+        {
+            mesh.tangents = ToVector4(geo.Tangents);
+        }
+
+        if (geo.UV0 is not null)
+        {
+            mesh.uv = ToVector2(geo.UV0);
+        }
+
+        if (geo.UV1 is not null)
+        {
+            mesh.uv1 = ToVector2(geo.UV1);
+        }
+
+        if (geo.Colors is not null)
+        {
+            var colors = new UE.Color[geo.VertexCount];
+            for (int i = 0; i < colors.Length; i++)
+            {
+                colors[i] = new UE.Color(geo.Colors[i * 4], geo.Colors[i * 4 + 1], geo.Colors[i * 4 + 2], geo.Colors[i * 4 + 3]);
+            }
+
+            mesh.colors = colors;
+        }
+
+        mesh.subMeshCount = geo.SubMeshes.Count;
+        for (int s = 0; s < geo.SubMeshes.Count; s++)
+        {
+            mesh.SetTriangles(geo.SubMeshes[s], s);
+        }
+    }
+
+    private static UE.Vector3[] ToVector3(float[] f)
+    {
+        var v = new UE.Vector3[f.Length / 3];
+        for (int i = 0; i < v.Length; i++)
+        {
+            v[i] = new UE.Vector3(f[i * 3], f[i * 3 + 1], f[i * 3 + 2]);
+        }
+
+        return v;
+    }
+
+    private static UE.Vector4[] ToVector4(float[] f)
+    {
+        var v = new UE.Vector4[f.Length / 4];
+        for (int i = 0; i < v.Length; i++)
+        {
+            v[i] = new UE.Vector4(f[i * 4], f[i * 4 + 1], f[i * 4 + 2], f[i * 4 + 3]);
+        }
+
+        return v;
+    }
+
+    private static UE.Vector2[] ToVector2(float[] f)
+    {
+        var v = new UE.Vector2[f.Length / 2];
+        for (int i = 0; i < v.Length; i++)
+        {
+            v[i] = new UE.Vector2(f[i * 2], f[i * 2 + 1]);
+        }
+
+        return v;
     }
 }

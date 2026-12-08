@@ -1,7 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using System.Reflection.PortableExecutable;
+using System.Text;
+using System.Threading.Tasks;
 using Uwp.Formats.Bundle;
 using Uwp.Formats.Serialized;
 using Uwp.Runtime.Player;
@@ -159,5 +166,602 @@ public class SceneLoaderTests
         Assert.Equal("unity_builtin_extra", SceneLoader.NormalizeKey("resources/unity_builtin_extra"));
         Assert.Equal("sharedassets0.assets", SceneLoader.NormalizeKey("SharedAssets0.assets"));
         Assert.Equal("sharedassets0.assets", SceneLoader.NormalizeKey(@"Library\SharedAssets0.assets"));
+    }
+
+    [Fact]
+    public void ResourcesLoad_PrefabIsAsset_SkipsFindAndLifecycle_AndPopulatesSharedMesh()
+    {
+        var entries = ResourcesFixture.BuildBundleEntries();
+        try
+        {
+            var loader = new SceneLoader(entries, alc: null, new StubHydrator(), log: null);
+            loader.LoadLevel(0);
+
+            UE.GameObject? prefab = UE.Resources.Load<UE.GameObject>("prefabs/hero");
+            Assert.NotNull(prefab);
+            Assert.True(prefab!.m_IsAsset);
+            Assert.True(prefab.transform.m_IsAsset);
+            Assert.False(prefab.activeInHierarchy);
+
+            UE.Transform? childT = prefab.transform.Find("HeroChild");
+            Assert.NotNull(childT);
+            UE.GameObject child = childT!.gameObject;
+            Assert.True(child.m_IsAsset);
+            Assert.False(child.activeInHierarchy);
+
+            UE.MonoBehaviour rootMb = Assert.Single(prefab.m_Components.OfType<UE.MonoBehaviour>());
+            UE.MonoBehaviour childMb = Assert.Single(child.m_Components.OfType<UE.MonoBehaviour>());
+            Type probeType = rootMb.GetType();
+            Assert.True(rootMb.m_IsAsset);
+            Assert.True(childMb.m_IsAsset);
+
+            UE.Object[] foundBefore = UE.Object.FindObjectsOfType(probeType);
+            Assert.DoesNotContain(rootMb, foundBefore);
+            Assert.DoesNotContain(childMb, foundBefore);
+
+            UE.Internal.Lifecycle.Wake(rootMb);
+            UE.Internal.Lifecycle.Wake(childMb);
+            FieldInfo awakeField = probeType.GetField("AwakeCalled")!;
+            Assert.False((bool)awakeField.GetValue(rootMb)!);
+            Assert.False((bool)awakeField.GetValue(childMb)!);
+
+            UE.MeshFilter? filter = prefab.GetComponent<UE.MeshFilter>();
+            Assert.NotNull(filter);
+            Assert.True(filter!.m_IsAsset);
+            Assert.NotNull(filter.sharedMesh);
+            Assert.Equal("BoxMesh", filter.sharedMesh.name);
+            Assert.True(filter.sharedMesh.m_IsAsset);
+            Assert.DoesNotContain(filter.sharedMesh, UE.Object.FindSceneObjectsOfType(typeof(UE.Mesh)));
+
+            var copy = (UE.GameObject)UE.Object.Instantiate(prefab);
+            Assert.False(copy.m_IsAsset);
+            Assert.True(copy.activeInHierarchy);
+            UE.MonoBehaviour copyRootMb = Assert.Single(copy.m_Components.OfType<UE.MonoBehaviour>());
+            UE.MonoBehaviour copyChildMb = Assert.Single(copy.transform.Find("HeroChild")!.gameObject.m_Components.OfType<UE.MonoBehaviour>());
+            Assert.False(copyRootMb.m_IsAsset);
+            Assert.False(copyChildMb.m_IsAsset);
+            Assert.True((bool)awakeField.GetValue(copyRootMb)!);
+            Assert.True((bool)awakeField.GetValue(copyChildMb)!);
+            UE.Object[] foundAfter = UE.Object.FindObjectsOfType(probeType);
+            Assert.Contains(copyRootMb, foundAfter);
+            Assert.Contains(copyChildMb, foundAfter);
+        }
+        finally
+        {
+            UE.Resources.LoadHook = null;
+            UE.Resources.LoadAllHook = null;
+            UE.Resources.UnloadUnusedAssets();
+        }
+    }
+
+    [Fact]
+    public void ResourcesLoad_AlreadyCachedPrefab_MarksEntireGraphAsAsset()
+    {
+        var entries = ResourcesFixture.BuildBundleEntries();
+        try
+        {
+            var loader = new SceneLoader(entries, alc: null, new StubHydrator(), log: null);
+            loader.LoadLevel(0);
+
+            // Simulate the prefab graph being materialized earlier through a non-Resources Resolve.
+            SerializedFile shared = Assert.Single(loader.Files, f => f.Name == "sharedassets0.assets");
+            var preCached = loader.Resolve(shared, new PPtr(0, 10)) as UE.GameObject;
+            Assert.NotNull(preCached);
+            Assert.False(preCached!.m_IsAsset);
+
+            // Resolving the same prefab through Resources.Load must mark the entire cached graph as assets.
+            UE.GameObject? loaded = UE.Resources.Load<UE.GameObject>("prefabs/hero");
+            Assert.Same(preCached, loaded);
+            Assert.True(loaded!.m_IsAsset);
+            Assert.True(loaded.transform.m_IsAsset);
+            Assert.False(loaded.activeInHierarchy);
+
+            UE.GameObject child = loaded.transform.Find("HeroChild")!.gameObject;
+            Assert.True(child.m_IsAsset);
+            Assert.True(child.transform.m_IsAsset);
+            Assert.False(child.activeInHierarchy);
+
+            UE.MonoBehaviour rootMb = Assert.Single(loaded.m_Components.OfType<UE.MonoBehaviour>());
+            UE.MonoBehaviour childMb = Assert.Single(child.m_Components.OfType<UE.MonoBehaviour>());
+            Assert.True(rootMb.m_IsAsset);
+            Assert.True(childMb.m_IsAsset);
+            Assert.DoesNotContain(rootMb, UE.Object.FindObjectsOfType(rootMb.GetType()));
+            Assert.DoesNotContain(childMb, UE.Object.FindObjectsOfType(childMb.GetType()));
+
+            UE.Internal.Lifecycle.Wake(rootMb);
+            UE.Internal.Lifecycle.Wake(childMb);
+            FieldInfo awakeField = rootMb.GetType().GetField("AwakeCalled")!;
+            Assert.False((bool)awakeField.GetValue(rootMb)!);
+            Assert.False((bool)awakeField.GetValue(childMb)!);
+        }
+        finally
+        {
+            UE.Resources.LoadHook = null;
+            UE.Resources.LoadAllHook = null;
+            UE.Resources.UnloadUnusedAssets();
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentResourcesLoadAndSceneLoad_DoNotMisclassifySceneObjects()
+    {
+        var entries = ResourcesFixture.BuildBundleEntries();
+        try
+        {
+            for (int i = 0; i < 10; i++)
+            {
+                UE.Resources.UnloadUnusedAssets();
+                var loader = new SceneLoader(entries, alc: null, new StubHydrator(), log: null);
+                loader.LoadLevel(0);
+
+                Task<UE.GameObject> assetTask = Task.Run(() => UE.Resources.Load<UE.GameObject>("prefabs/hero"));
+                Task<LoadedScene> sceneTask = Task.Run(() => loader.LoadLevel(1));
+                await Task.WhenAll(assetTask, sceneTask);
+
+                UE.GameObject? prefab = await assetTask;
+                LoadedScene level1 = await sceneTask;
+
+                Assert.NotNull(prefab);
+                Assert.True(prefab!.m_IsAsset);
+                UE.GameObject sceneRoot = Assert.Single(level1.RootObjects, g => g.name == "Level1Root");
+                Assert.False(sceneRoot.m_IsAsset);
+                Assert.False(sceneRoot.transform.m_IsAsset);
+                Assert.True(sceneRoot.activeInHierarchy);
+            }
+        }
+        finally
+        {
+            UE.Resources.LoadHook = null;
+            UE.Resources.LoadAllHook = null;
+            UE.Resources.UnloadUnusedAssets();
+        }
+    }
+}
+
+/// <summary>
+/// Builds a minimal synthetic bundle (Game.dll + mainData + level1 + sharedassets0.assets) with a ResourceManager
+/// pointing at a prefab GameObject (with child, MonoBehaviour and MeshFilter -> Mesh) for SceneLoader/Resources tests.
+/// </summary>
+internal static class ResourcesFixture
+{
+    private const int HeaderSize = 20;
+    private const uint Version = 17;
+    private const int ClassGameObject = 1;
+    private const int ClassTransform = 4;
+    private const int ClassMeshFilter = 33;
+    private const int ClassMesh = 43;
+    private const int ClassMonoBehaviour = 114;
+    private const int ClassMonoScript = 115;
+    private const int ClassResourceManager = 147;
+
+    private static readonly ImmutableArray<byte> MscorlibPublicKeyToken =
+        ImmutableArray.Create<byte>(0xB7, 0x7A, 0x5C, 0x56, 0x19, 0x34, 0xE0, 0x89);
+
+    private sealed record TreeNode(string Type, string Name, int Level, int ByteSize = -1, int TypeFlags = 0);
+    private sealed record TypeDef(int ClassId, IReadOnlyList<TreeNode> Tree);
+    private sealed record ObjDef(long PathId, int TypeIndex, byte[] Data);
+
+    private static readonly IReadOnlyList<TreeNode> GameObjectTree = new TreeNode[]
+    {
+        new("GameObject", "Base", 0),
+        new("vector", "m_Component", 1),
+        new("Array", "Array", 2, -1, 1),
+        new("int", "size", 3, 4),
+        new("ComponentPair", "data", 3),
+        new("PPtr<Component>", "component", 4),
+        new("int", "m_FileID", 5, 4),
+        new("SInt64", "m_PathID", 5, 8),
+        new("int", "m_Layer", 1, 4),
+        new("string", "m_Name", 1),
+        new("Array", "Array", 2, -1, 1),
+        new("int", "size", 3, 4),
+        new("char", "data", 3, 1),
+        new("int", "m_Tag", 1, 4),
+        new("bool", "m_IsActive", 1, 1),
+    };
+
+    private static readonly IReadOnlyList<TreeNode> TransformTree = new TreeNode[]
+    {
+        new("Transform", "Base", 0),
+        new("PPtr<GameObject>", "m_GameObject", 1),
+        new("int", "m_FileID", 2, 4),
+        new("SInt64", "m_PathID", 2, 8),
+        new("vector", "m_Children", 1),
+        new("Array", "Array", 2, -1, 1),
+        new("int", "size", 3, 4),
+        new("PPtr<Transform>", "data", 3),
+        new("int", "m_FileID", 4, 4),
+        new("SInt64", "m_PathID", 4, 8),
+        new("PPtr<Transform>", "m_Father", 1),
+        new("int", "m_FileID", 2, 4),
+        new("SInt64", "m_PathID", 2, 8),
+    };
+
+    private static readonly IReadOnlyList<TreeNode> MeshFilterTree = new TreeNode[]
+    {
+        new("MeshFilter", "Base", 0),
+        new("PPtr<GameObject>", "m_GameObject", 1),
+        new("int", "m_FileID", 2, 4),
+        new("SInt64", "m_PathID", 2, 8),
+        new("PPtr<Mesh>", "m_Mesh", 1),
+        new("int", "m_FileID", 2, 4),
+        new("SInt64", "m_PathID", 2, 8),
+    };
+
+    private static readonly IReadOnlyList<TreeNode> MeshTree = new TreeNode[]
+    {
+        new("Mesh", "Base", 0),
+        new("string", "m_Name", 1),
+        new("Array", "Array", 2, -1, 1),
+        new("int", "size", 3, 4),
+        new("char", "data", 3, 1),
+    };
+
+    private static readonly IReadOnlyList<TreeNode> MonoBehaviourTree = new TreeNode[]
+    {
+        new("MonoBehaviour", "Base", 0),
+        new("PPtr<GameObject>", "m_GameObject", 1),
+        new("int", "m_FileID", 2, 4),
+        new("SInt64", "m_PathID", 2, 8),
+        new("UInt8", "m_Enabled", 1, 1),
+        new("PPtr<MonoScript>", "m_Script", 1),
+        new("int", "m_FileID", 2, 4),
+        new("SInt64", "m_PathID", 2, 8),
+        new("string", "m_Name", 1),
+        new("Array", "Array", 2, -1, 1),
+        new("int", "size", 3, 4),
+        new("char", "data", 3, 1),
+    };
+
+    private static readonly IReadOnlyList<TreeNode> MonoScriptTree = new TreeNode[]
+    {
+        new("MonoScript", "Base", 0),
+        new("string", "m_Name", 1),
+        new("Array", "Array", 2, -1, 1),
+        new("int", "size", 3, 4),
+        new("char", "data", 3, 1),
+        new("string", "m_ClassName", 1),
+        new("Array", "Array", 2, -1, 1),
+        new("int", "size", 3, 4),
+        new("char", "data", 3, 1),
+        new("string", "m_Namespace", 1),
+        new("Array", "Array", 2, -1, 1),
+        new("int", "size", 3, 4),
+        new("char", "data", 3, 1),
+        new("string", "m_AssemblyName", 1),
+        new("Array", "Array", 2, -1, 1),
+        new("int", "size", 3, 4),
+        new("char", "data", 3, 1),
+    };
+
+    private static readonly IReadOnlyList<TreeNode> ResourceManagerTree = new TreeNode[]
+    {
+        new("ResourceManager", "Base", 0),
+        new("map", "m_Container", 1),
+        new("Array", "Array", 2, -1, 1),
+        new("int", "size", 3, 4),
+        new("pair", "data", 3),
+        new("string", "first", 4),
+        new("Array", "Array", 5, -1, 1),
+        new("int", "size", 6, 4),
+        new("char", "data", 6, 1),
+        new("PPtr<Object>", "second", 4),
+        new("int", "m_FileID", 5, 4),
+        new("SInt64", "m_PathID", 5, 8),
+    };
+
+    public static IReadOnlyList<(string name, byte[] data)> BuildBundleEntries() =>
+        new (string, byte[])[]
+        {
+            ("Game.dll", BuildProbeAssembly()),
+            ("mainData", BuildMainData()),
+            ("level1", BuildLevel1()),
+            ("sharedassets0.assets", BuildSharedAssets()),
+        };
+
+    private static byte[] BuildMainData()
+    {
+        var types = new List<TypeDef> { new(ClassResourceManager, ResourceManagerTree) };
+        var objects = new List<ObjDef>
+        {
+            new(1, 0, ResourceManagerData(("prefabs/hero", 1, 10), ("meshes/box", 1, 40))),
+        };
+        return Serialize(types, objects, new[] { "sharedassets0.assets" });
+    }
+
+    private static byte[] BuildLevel1()
+    {
+        var types = new List<TypeDef>
+        {
+            new(ClassGameObject, GameObjectTree),
+            new(ClassTransform, TransformTree),
+        };
+        var objects = new List<ObjDef>
+        {
+            new(100, 0, GameObjectData("Level1Root", (0, 101))),
+            new(101, 1, TransformData(100, Array.Empty<long>(), 0)),
+        };
+        return Serialize(types, objects, Array.Empty<string>());
+    }
+
+    private static byte[] BuildSharedAssets()
+    {
+        var types = new List<TypeDef>
+        {
+            new(ClassGameObject, GameObjectTree),
+            new(ClassTransform, TransformTree),
+            new(ClassMonoBehaviour, MonoBehaviourTree),
+            new(ClassMeshFilter, MeshFilterTree),
+            new(ClassMonoScript, MonoScriptTree),
+            new(ClassMesh, MeshTree),
+        };
+        var objects = new List<ObjDef>
+        {
+            new(10, 0, GameObjectData("HeroRoot", (0, 11), (0, 12), (0, 13))),
+            new(11, 1, TransformData(10, new long[] { 21 }, 0)),
+            new(12, 2, MonoBehaviourData(10, 30)),
+            new(13, 3, MeshFilterData(10, 40)),
+            new(20, 0, GameObjectData("HeroChild", (0, 21), (0, 22))),
+            new(21, 1, TransformData(20, Array.Empty<long>(), 11)),
+            new(22, 2, MonoBehaviourData(20, 30)),
+            new(30, 4, MonoScriptData("PrefabProbe", "Game", "Game.dll")),
+            new(40, 5, MeshData("BoxMesh")),
+        };
+        return Serialize(types, objects, Array.Empty<string>());
+    }
+
+    private static byte[] BuildProbeAssembly()
+    {
+        var mb = new MetadataBuilder();
+        mb.AddModule(0, mb.GetOrAddString("Game.dll"), mb.GetOrAddGuid(Guid.NewGuid()), default, default);
+        mb.AddAssembly(mb.GetOrAddString("Game"), new Version(1, 0, 0, 0), default, default, default, AssemblyHashAlgorithm.None);
+
+        AssemblyReferenceHandle mscorlib = mb.AddAssemblyReference(
+            mb.GetOrAddString("mscorlib"), new Version(2, 0, 0, 0), default,
+            mb.GetOrAddBlob(MscorlibPublicKeyToken), default, default);
+        AssemblyReferenceHandle unity = mb.AddAssemblyReference(
+            mb.GetOrAddString("UnityEngine"), new Version(0, 0, 0, 0), default, default, default, default);
+
+        TypeReferenceHandle monoBehaviour = mb.AddTypeReference(unity, mb.GetOrAddString("UnityEngine"), mb.GetOrAddString("MonoBehaviour"));
+
+        var voidSigBlob = new BlobBuilder();
+        new BlobEncoder(voidSigBlob).MethodSignature(isInstanceMethod: true).Parameters(0, r => r.Void(), p => { });
+        BlobHandle voidSig = mb.GetOrAddBlob(voidSigBlob);
+
+        var boolFieldBlob = new BlobBuilder();
+        new BlobEncoder(boolFieldBlob).FieldSignature().Boolean();
+        BlobHandle boolFieldSig = mb.GetOrAddBlob(boolFieldBlob);
+
+        MemberReferenceHandle baseCtor = mb.AddMemberReference(monoBehaviour, mb.GetOrAddString(".ctor"), voidSig);
+        FieldDefinitionHandle awakeField = mb.AddFieldDefinition(FieldAttributes.Public, mb.GetOrAddString("AwakeCalled"), boolFieldSig);
+
+        var ilStream = new BlobBuilder();
+        var bodies = new MethodBodyStreamEncoder(ilStream);
+
+        var ctorIl = new InstructionEncoder(new BlobBuilder());
+        ctorIl.OpCode(ILOpCode.Ldarg_0);
+        ctorIl.Call(baseCtor);
+        ctorIl.OpCode(ILOpCode.Ret);
+        int ctorBody = bodies.AddMethodBody(ctorIl);
+
+        var awakeIl = new InstructionEncoder(new BlobBuilder());
+        awakeIl.OpCode(ILOpCode.Ldarg_0);
+        awakeIl.OpCode(ILOpCode.Ldc_i4_1);
+        awakeIl.OpCode(ILOpCode.Stfld);
+        awakeIl.Token(awakeField);
+        awakeIl.OpCode(ILOpCode.Ret);
+        int awakeBody = bodies.AddMethodBody(awakeIl);
+
+        mb.AddTypeDefinition(default, default, mb.GetOrAddString("<Module>"), default,
+            MetadataTokens.FieldDefinitionHandle(1), MetadataTokens.MethodDefinitionHandle(1));
+        mb.AddTypeDefinition(TypeAttributes.Public | TypeAttributes.Class, mb.GetOrAddString("Game"), mb.GetOrAddString("PrefabProbe"),
+            monoBehaviour, MetadataTokens.FieldDefinitionHandle(1), MetadataTokens.MethodDefinitionHandle(1));
+
+        mb.AddMethodDefinition(MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
+            MethodImplAttributes.IL, mb.GetOrAddString(".ctor"), voidSig, ctorBody, MetadataTokens.ParameterHandle(1));
+        mb.AddMethodDefinition(MethodAttributes.Public | MethodAttributes.HideBySig,
+            MethodImplAttributes.IL, mb.GetOrAddString("Awake"), voidSig, awakeBody, MetadataTokens.ParameterHandle(1));
+
+        var pe = new ManagedPEBuilder(new PEHeaderBuilder(imageCharacteristics: Characteristics.Dll), new MetadataRootBuilder(mb), ilStream);
+        var output = new BlobBuilder();
+        pe.Serialize(output);
+        return output.ToArray();
+    }
+
+    private static byte[] GameObjectData(string name, params (int File, long Path)[] components)
+    {
+        var s = new ByteSink(0);
+        s.I32(components.Length);
+        foreach (var (file, path) in components) { s.I32(file); s.I64(path); }
+        s.I32(0);
+        s.Str(name);
+        s.I32(0);
+        s.U8(1);
+        return s.ToArray();
+    }
+
+    private static byte[] TransformData(long gameObject, long[] children, long father)
+    {
+        var s = new ByteSink(0);
+        s.I32(0); s.I64(gameObject);
+        s.I32(children.Length);
+        foreach (long c in children) { s.I32(0); s.I64(c); }
+        s.I32(0); s.I64(father);
+        return s.ToArray();
+    }
+
+    private static byte[] MeshFilterData(long gameObject, long mesh)
+    {
+        var s = new ByteSink(0);
+        s.I32(0); s.I64(gameObject);
+        s.I32(0); s.I64(mesh);
+        return s.ToArray();
+    }
+
+    private static byte[] MeshData(string name)
+    {
+        var s = new ByteSink(0);
+        s.Str(name);
+        return s.ToArray();
+    }
+
+    private static byte[] MonoBehaviourData(long gameObject, long script)
+    {
+        var s = new ByteSink(0);
+        s.I32(0); s.I64(gameObject);
+        s.U8(1);
+        s.I32(0); s.I64(script);
+        s.Str(string.Empty);
+        return s.ToArray();
+    }
+
+    private static byte[] MonoScriptData(string className, string ns, string assemblyName)
+    {
+        var s = new ByteSink(0);
+        s.Str(className);
+        s.Str(className);
+        s.Str(ns);
+        s.Str(assemblyName);
+        return s.ToArray();
+    }
+
+    private static byte[] ResourceManagerData(params (string Path, int FileId, long PathId)[] entries)
+    {
+        var s = new ByteSink(0);
+        s.I32(entries.Length);
+        foreach (var (path, fileId, pathId) in entries)
+        {
+            s.Str(path);
+            s.I32(fileId);
+            s.I64(pathId);
+        }
+        return s.ToArray();
+    }
+
+    private static byte[] Serialize(List<TypeDef> types, List<ObjDef> objects, string[] externals)
+    {
+        var m = new ByteSink(HeaderSize);
+        m.CString("2020.3.0f1");
+        m.I32(19);
+        m.U8(1);
+        m.I32(types.Count);
+        foreach (TypeDef t in types)
+        {
+            m.I32(t.ClassId);
+            m.U8(0);
+            m.I16(-1);
+            if (t.ClassId < 0 || t.ClassId == ClassMonoBehaviour) m.Bytes(Hash16(0xA0 + t.ClassId));
+            m.Bytes(Hash16(0xB0 + t.ClassId));
+            WriteBlob(m, t.Tree);
+        }
+
+        m.I32(objects.Count);
+        var starts = new long[objects.Count];
+        long running = 0;
+        for (int i = 0; i < objects.Count; i++) { starts[i] = running; running += objects[i].Data.Length; }
+        for (int i = 0; i < objects.Count; i++)
+        {
+            m.Align(4);
+            m.I64(objects[i].PathId);
+            m.U32((uint)starts[i]);
+            m.U32((uint)objects[i].Data.Length);
+            m.I32(objects[i].TypeIndex);
+        }
+
+        m.I32(0); // script types
+        m.I32(externals.Length);
+        foreach (string ext in externals)
+        {
+            m.CString(string.Empty);
+            m.Bytes(new byte[16]);
+            m.I32(0);
+            m.CString(ext);
+        }
+
+        m.CString(string.Empty); // user info
+        byte[] meta = m.ToArray();
+        uint dataOffset = (uint)((HeaderSize + meta.Length + 15) & ~15);
+        int fileSize = (int)dataOffset + (int)running;
+        byte[] file = new byte[fileSize];
+
+        WriteBE32(file, 0, (uint)meta.Length);
+        WriteBE32(file, 4, (uint)fileSize);
+        WriteBE32(file, 8, Version);
+        WriteBE32(file, 12, dataOffset);
+        file[16] = 0;
+        Buffer.BlockCopy(meta, 0, file, HeaderSize, meta.Length);
+        for (int i = 0; i < objects.Count; i++)
+        {
+            Buffer.BlockCopy(objects[i].Data, 0, file, (int)dataOffset + (int)starts[i], objects[i].Data.Length);
+        }
+
+        return file;
+    }
+
+    private static void WriteBlob(ByteSink s, IReadOnlyList<TreeNode> nodes)
+    {
+        var strings = new List<byte>();
+        var offsets = new Dictionary<string, uint>(StringComparer.Ordinal);
+        uint Intern(string text)
+        {
+            if (offsets.TryGetValue(text, out uint off)) return off;
+            uint pos = (uint)strings.Count;
+            strings.AddRange(Encoding.UTF8.GetBytes(text));
+            strings.Add(0);
+            offsets[text] = pos;
+            return pos;
+        }
+
+        var entries = new List<(TreeNode Node, uint TypeOff, uint NameOff)>(nodes.Count);
+        foreach (TreeNode n in nodes) entries.Add((n, Intern(n.Type), Intern(n.Name)));
+
+        s.I32(entries.Count);
+        s.I32(strings.Count);
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var (n, typeOff, nameOff) = entries[i];
+            s.I16(1);
+            s.U8((byte)n.Level);
+            s.U8((byte)n.TypeFlags);
+            s.U32(typeOff);
+            s.U32(nameOff);
+            s.I32(n.ByteSize);
+            s.I32(i);
+            s.I32(0);
+        }
+        s.Bytes(strings.ToArray());
+    }
+
+    private static byte[] Hash16(int seed)
+    {
+        var b = new byte[16];
+        for (int i = 0; i < 16; i++) b[i] = (byte)(seed + i);
+        return b;
+    }
+
+    private static void WriteBE32(byte[] buf, int off, uint v)
+    {
+        buf[off] = (byte)(v >> 24);
+        buf[off + 1] = (byte)(v >> 16);
+        buf[off + 2] = (byte)(v >> 8);
+        buf[off + 3] = (byte)v;
+    }
+
+    private sealed class ByteSink
+    {
+        private readonly MemoryStream _ms = new();
+        private readonly int _baseOffset;
+
+        public ByteSink(int baseOffset) => _baseOffset = baseOffset;
+        public void U8(byte v) => _ms.WriteByte(v);
+        public void I16(short v) { U8((byte)v); U8((byte)(v >> 8)); }
+        public void I32(int v) => U32((uint)v);
+        public void U32(uint v) { U8((byte)v); U8((byte)(v >> 8)); U8((byte)(v >> 16)); U8((byte)(v >> 24)); }
+        public void I64(long v) { U32((uint)v); U32((uint)(v >> 32)); }
+        public void Bytes(byte[] data) => _ms.Write(data, 0, data.Length);
+        public void CString(string text) { Bytes(Encoding.UTF8.GetBytes(text)); U8(0); }
+        public void Align(int n) { while (((_baseOffset + (int)_ms.Length) & (n - 1)) != 0) U8(0); }
+        public void Str(string text) { byte[] b = Encoding.UTF8.GetBytes(text); I32(b.Length); Bytes(b); Align(4); }
+        public byte[] ToArray() => _ms.ToArray();
     }
 }

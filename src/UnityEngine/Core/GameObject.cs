@@ -74,14 +74,19 @@ namespace UnityEngine
             get { return m_ActiveSelf; }
         }
 
+        /// <summary>
+        /// True when this GameObject and every ancestor are locally active and not assets.
+        /// Assets (such as prefabs loaded through Resources) are never part of the active scene hierarchy,
+        /// so neither they nor any descendants parented beneath them are active in the hierarchy.
+        /// </summary>
         public bool activeInHierarchy
         {
             get
             {
-                if (!m_ActiveSelf) return false;
+                if (!m_ActiveSelf || m_IsAsset) return false;
                 for (Transform t = m_Transform.m_Parent; (object)t != null; t = t.m_Parent)
                 {
-                    if (!t.m_GameObject.m_ActiveSelf) return false;
+                    if (!t.m_GameObject.m_ActiveSelf || t.m_GameObject.m_IsAsset) return false;
                 }
                 return true;
             }

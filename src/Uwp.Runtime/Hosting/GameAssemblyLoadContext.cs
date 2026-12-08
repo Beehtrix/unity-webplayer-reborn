@@ -33,6 +33,18 @@ public enum AssemblyResolutionDecision
     /// <summary>A bundle entry sits on the denylist and was never loaded from the bundle.</summary>
     BundleDenied,
 
+    /// <summary>
+    /// A bundle assembly was rewritten by <see cref="BindingRewriter"/> to replace delegate async members, AppDomainSetup
+    /// accessors or <c>__Internal</c> P/Invokes. The reason field lists the changes.
+    /// </summary>
+    BindingRewritten,
+
+    /// <summary>A bundle assembly could not be rewritten and was loaded unchanged.</summary>
+    BindingRewriteSkipped,
+
+    /// <summary>The <c>Uwp.Runtime</c> assembly name was bound to the clean-room BCL compat helpers.</summary>
+    CompatAlias,
+
     /// <summary>A bundle entry is not a CLI (managed) image and was ignored.</summary>
     SkippedNotManaged,
 
@@ -86,6 +98,9 @@ public sealed class GameAssemblyLoadContext : AssemblyLoadContext
     /// <summary>The clean-room UnityEngine shim, shared with the default context.</summary>
     public static Assembly ShimAssembly { get; } = typeof(UnityEngine.Object).Assembly;
 
+    /// <summary>The assembly that holds <see cref="BclCompat"/>; rewritten game code references it by name.</summary>
+    public static Assembly CompatAssembly { get; } = typeof(BclCompat).Assembly;
+
     /// <summary>
     /// Creates a context over the given bundle entries. Entries whose file name is denied are never parsed;
     /// pass <see cref="Array.Empty{T}"/> bytes for them if the caller has not read them.
@@ -118,10 +133,46 @@ public sealed class GameAssemblyLoadContext : AssemblyLoadContext
                 continue;
             }
 
-            var image = new BundleAssemblyImage(name, internalName, data);
-            _images.Add(image);
-            _imageByKey.TryAdd(Normalize(internalName), image);
-            _stemByKey.TryAdd(Normalize(stem), image);
+            _images.Add(new BundleAssemblyImage(name, internalName, data));
+        }
+
+        RewriteBindings();
+    }
+
+    /// <summary>
+    /// Rewrites every accepted bundle assembly once, before any of them is loaded, and indexes the rewritten images.
+    /// Images the rewriter cannot parse are kept unchanged and logged.
+    /// </summary>
+    private void RewriteBindings()
+    {
+        if (_images.Count > 0)
+        {
+            BindingTypeIndex index = BindingTypeIndex.FromImages(_images.Select(i => i.Data));
+            for (int i = 0; i < _images.Count; i++)
+            {
+                BundleAssemblyImage image = _images[i];
+                try
+                {
+                    byte[] bytes = BindingRewriter.Rewrite(image.Data, index, out BindingRewriteReport report);
+                    if (report.Changed)
+                    {
+                        Record(image.EntryPath, AssemblyResolutionDecision.BindingRewritten, null, report.Summary);
+                    }
+
+                    _images[i] = new BundleAssemblyImage(image.EntryPath, image.AssemblyName, bytes);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    Record(image.EntryPath, AssemblyResolutionDecision.BindingRewriteSkipped, null,
+                        $"{ex.GetType().Name}: {ex.Message}; loaded unchanged");
+                }
+            }
+        }
+
+        foreach (BundleAssemblyImage image in _images)
+        {
+            _imageByKey.TryAdd(Normalize(image.AssemblyName), image);
+            _stemByKey.TryAdd(Normalize(EntryStem(image.EntryPath)), image);
         }
     }
 
@@ -238,6 +289,12 @@ public sealed class GameAssemblyLoadContext : AssemblyLoadContext
         {
             Record(requested, AssemblyResolutionDecision.ShimAlias, ShimAssembly.FullName, "clean-room UnityEngine shim");
             return ShimAssembly;
+        }
+
+        if (simple == CompatAssembly.GetName().Name)
+        {
+            Record(requested, AssemblyResolutionDecision.CompatAlias, CompatAssembly.FullName, "clean-room BCL compat helpers");
+            return CompatAssembly;
         }
 
         if (IsHostName(simple))
