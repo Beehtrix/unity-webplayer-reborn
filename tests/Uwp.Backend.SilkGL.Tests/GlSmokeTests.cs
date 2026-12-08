@@ -59,7 +59,7 @@ namespace Uwp.Backend.SilkGL.Tests
                 options.IsVisible = false;
                 options.ShouldSwapAutomatically = false;
                 options.API = new GraphicsAPI(ContextAPI.OpenGL, ContextProfile.Core, ContextFlags.ForwardCompatible, new APIVersion(3, 3));
-                IWindow window = Window.Create(options);
+                IWindow window = Silk.NET.Windowing.Window.Create(options);
                 window.Initialize();
                 if (window.IsClosing) { reason = "window closed on creation"; return null; }
                 return window;
