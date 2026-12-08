@@ -12,6 +12,8 @@ namespace UnityEngine.Tests
             Assert.True(typeof(Component).IsAssignableFrom(typeof(TextMesh)));
         }
 
+        // The defaults below are a guess, not Unity's contract: characterSize 0 and richText false are [verify]
+        // placeholders (see src/UnityEngine/Rendering/TextMesh.cs). Do not treat this test as proof of Unity's values.
         [Fact]
         public void TextMesh_DefaultState()
         {

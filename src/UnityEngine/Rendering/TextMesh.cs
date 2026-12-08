@@ -5,8 +5,11 @@
 // BuiltinComponentFactory), so hydration writes these properties directly.
 //
 // Default values: the initial state mirrors the GUIText shim (white color, line spacing 1, tab size 4).
-// Unity's own defaults for these properties were not verified against a Unity 3.x bundle; the serialized
-// values in the bundles overwrite them on load.
+// [verify] Unity's own defaults for the other members are unconfirmed. characterSize is 0 and richText is false
+// here as placeholders, not known values: characterSize 0 would draw nothing, and Unity's default may be 1.
+// No bundle shows the default, because every bundle serializes these fields with explicit values (see
+// docs/format-notes.md, section 9c). Change them only with evidence (a runtime-created TextMesh, or a bundle
+// that omits the field). The serialized values overwrite these on load.
 
 namespace UnityEngine
 {
