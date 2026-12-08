@@ -49,7 +49,8 @@ namespace UnityEngine
                 {
                     foreach (Camera c in Registry)
                     {
-                        if (!c.enabled) continue;
+                        // Destroyed cameras stay in Registry (nothing unregisters them), so skip them here.
+                        if (c.m_IsDestroyed || !c.enabled) continue;
                         if (c.gameObject != null && c.gameObject.tag == "MainCamera") return c;
                         if (fallback == null) fallback = c;
                     }
@@ -70,7 +71,7 @@ namespace UnityEngine
                 lock (Registry)
                 {
                     List<Camera> result = new List<Camera>();
-                    foreach (Camera c in Registry) if (c.enabled) result.Add(c);
+                    foreach (Camera c in Registry) if (!c.m_IsDestroyed && c.enabled) result.Add(c);
                     return result.ToArray();
                 }
             }

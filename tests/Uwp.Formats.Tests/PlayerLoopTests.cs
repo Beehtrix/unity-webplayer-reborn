@@ -99,6 +99,19 @@ namespace PlayerProbes
         private void OnGUI() => Spawned = new GameObject("spawned-in-ongui");
     }
 
+    /// <summary>Logs every OnMouse* callback and Update, so tests can check picking runs before Update.</summary>
+    public class MouseProbe : MonoBehaviour
+    {
+        private void OnMouseEnter() => Log.Events.Add("Enter");
+        private void OnMouseOver() => Log.Events.Add("Over");
+        private void OnMouseExit() => Log.Events.Add("Exit");
+        private void OnMouseDown() => Log.Events.Add("Down");
+        private void OnMouseDrag() => Log.Events.Add("Drag");
+        private void OnMouseUp() => Log.Events.Add("Up");
+        private void OnMouseUpAsButton() => Log.Events.Add("UpAsButton");
+        private void Update() => Log.Events.Add("Update");
+    }
+
     public class AsyncProbe : MonoBehaviour
     {
         public AsyncOperation? Op;
@@ -170,6 +183,48 @@ namespace Uwp.Formats.Tests
 
         private static LoadedScene Scene(string file, params MonoBehaviour[] behaviours) =>
             new LoadedScene(file, new GameObject[0], behaviours, new string[0]);
+
+        /// <summary>Synthetic pointer. The test edits it between Steps; PlayerLoop reads it through Input.BeginFrame.</summary>
+        private sealed class ScriptedPointer : IInputSource
+        {
+            public float X;
+            public float Y;
+            public bool Down;
+
+            public bool IsKeyHeld(KeyCode key) => key == KeyCode.Mouse0 && Down;
+            public float MouseX => X;
+            public float MouseY => Y;
+            public float MouseDeltaX => 0f;
+            public float MouseDeltaY => 0f;
+            public float ScrollDelta => 0f;
+            public string InputString => string.Empty;
+            public Touch[] Touches => Array.Empty<Touch>();
+            public Vector3 Acceleration => default;
+            public float JoystickAxis(int joystick, int axis) => 0f;
+        }
+
+        /// <summary>A 4x4x4 box collider with a MouseProbe, placed inactive and then activated like <see cref="Place{T}"/>.</summary>
+        private static PlayerProbes.MouseProbe PlaceMouseTarget(Vector3 position)
+        {
+            var go = new GameObject("MouseTarget");
+            go.m_ActiveSelf = false;
+            go.transform.position = position;
+            go.AddComponent<BoxCollider>().size = new Vector3(4f, 4f, 4f);
+            PlayerProbes.MouseProbe probe = go.AddComponent<PlayerProbes.MouseProbe>();
+            go.m_ActiveSelf = true;
+            return probe;
+        }
+
+        private static Camera PlaceCamera(Vector3 position)
+        {
+            var go = new GameObject("MainCamera");
+            go.m_ActiveSelf = false;
+            go.transform.position = position;
+            Camera cam = go.AddComponent<Camera>();
+            cam.pixelRect = new Rect(0f, 0f, 960f, 600f); // matches the default PlayerOptions screen size
+            go.m_ActiveSelf = true;
+            return cam;
+        }
 
         [Fact]
         public void Boot_RejectsOutOfRangeLevel()
@@ -363,6 +418,85 @@ namespace Uwp.Formats.Tests
             loop.Step();
             Assert.Equal(new[] { 0, 1, 0 }, loaded); // unknown name: request refused, level unchanged
             Assert.Equal(0, loop.Report().CurrentLevel);
+        }
+
+        [Fact]
+        public void MousePicking_InStep_OnMouseCallbacksRunBeforeUpdateEachFrame()
+        {
+            Isolate();
+            Log.Events.Clear();
+            MousePicking.Reset();
+
+            Camera cam = PlaceCamera(new Vector3(0f, 0f, -10f));
+            PlayerProbes.MouseProbe target = PlaceMouseTarget(Vector3.zero);
+
+            var loop = new PlayerLoop();
+            loop.Boot(new FakeSceneLoader(1, _ => Scene("level0", target)), 0);
+            Assert.Equal(cam, Camera.main);
+
+            // Boot installs the headless source (no pointer); swap in the synthetic pointer for the run.
+            var pointer = new ScriptedPointer { X = 480f, Y = 300f }; // screen centre, top-left origin
+            try
+            {
+                Input.SetSource(pointer);
+                Log.Events.Clear();
+
+                loop.Step(); // pointer over the target, button up
+                pointer.Down = true;
+                loop.Step(); // press
+                loop.Step(); // held
+                pointer.Down = false;
+                loop.Step(); // release over the target
+                pointer.X = 0f;
+                pointer.Y = 0f;
+                loop.Step(); // pointer moved to the corner, off the target
+
+                // Each frame: picking callbacks first, then that frame's Update (Start ran in frame 1 before picking).
+                Assert.Equal(
+                    new[]
+                    {
+                        "Enter", "Over", "Update",
+                        "Over", "Down", "Update",
+                        "Over", "Drag", "Update",
+                        "Over", "Up", "UpAsButton", "Update",
+                        "Exit", "Update",
+                    },
+                    Log.Events);
+                Assert.Equal(0, loop.Report().ExceptionTotal);
+            }
+            finally
+            {
+                Input.SetSource(null);
+                Input.ClearState();
+                MousePicking.Reset();
+            }
+        }
+
+        [Fact]
+        public void MousePicking_InStep_NoCameraMain_PicksNothingAndLoopStillRuns()
+        {
+            Isolate();
+            Log.Events.Clear();
+            MousePicking.Reset();
+
+            PlayerProbes.MouseProbe target = PlaceMouseTarget(Vector3.zero);
+            var loop = new PlayerLoop();
+            loop.Boot(new FakeSceneLoader(1, _ => Scene("level0", target)), 0);
+            Assert.Null(Camera.main);
+
+            try
+            {
+                Input.SetSource(new ScriptedPointer { X = 480f, Y = 300f, Down = true });
+                loop.Run(3);
+                Assert.Equal(new[] { "Update", "Update", "Update" }, Log.Events);
+                Assert.Equal(0, loop.Report().ExceptionTotal);
+            }
+            finally
+            {
+                Input.SetSource(null);
+                Input.ClearState();
+                MousePicking.Reset();
+            }
         }
 
         [SkippableTheory]
