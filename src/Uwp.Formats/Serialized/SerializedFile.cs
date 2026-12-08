@@ -6,18 +6,22 @@ using Uwp.Formats.IO;
 namespace Uwp.Formats.Serialized;
 
 /// <summary>
-/// Parser for Unity SerializedFile assets (format versions 6 through 22; the layout details are
-/// most carefully handled for 6-15). Implementation written from format knowledge.
+/// Parser for Unity SerializedFile assets (format versions 5 through 22; the layout details are
+/// most carefully handled for 5-15). Implementation written from format knowledge and checked
+/// against real Unity 2.0.2f2 (v5), 2.5.5b4 (v7), 2.6.1f3 (v6), 3.4.1f5 (v8) and 4.x (v9) files.
 /// </summary>
 /// <remarks>
-/// Assumptions (not yet confirmed against real sample files; see tests and the known-gaps list):
+/// Assumptions (see tests and docs/format-notes.md section 9):
 /// <list type="bullet">
 /// <item>Header: metadataSize, fileSize, version, dataOffset are u32 BE. For v9+ an endianness byte
 /// (0 = little, non-zero = big) and three reserved bytes follow. For v22+ the header continues with
 /// metadataSize u32, fileSize i64, dataOffset i64, reserved i64 (48-byte header in total), read in
 /// the file's byte order.</item>
-/// <item>For v&lt;9 the metadata is assumed to sit at the end of the file, starting at
-/// <c>fileSize - metadataSize</c>; the endianness byte is the first byte of that region.</item>
+/// <item>For v&lt;9 the metadata sits at the end of the file, starting at <c>fileSize - metadataSize</c>;
+/// the endianness byte is the first byte of that region. Object byteStart values are absolute in
+/// those files (dataOffset is 0), and the first object's data starts at offset 16.</item>
+/// <item>The unityVersion string is present from v8. Format 5, 6 and 7 files (Unity 2.x) go straight
+/// from the endianness byte to the type count.</item>
 /// <item>Type table: before v13 each type is classId i32 plus an optional legacy tree (no hash);
 /// from v13 each type is classId, stripped (v16+), scriptTypeIndex (v17+), a script id when
 /// classId &lt; 0 or 114, a 16-byte old type hash, and an optional blob tree.</item>
@@ -32,7 +36,7 @@ namespace Uwp.Formats.Serialized;
 public sealed class SerializedFile
 {
     /// <summary>Lowest format version this parser accepts.</summary>
-    public const int MinSupportedVersion = 6;
+    public const int MinSupportedVersion = 5;
 
     /// <summary>Highest format version this parser accepts.</summary>
     public const int MaxSupportedVersion = 22;
@@ -56,10 +60,10 @@ public sealed class SerializedFile
     /// <summary>Name given to <see cref="Parse"/>; used for diagnostics only.</summary>
     public string Name { get; }
 
-    /// <summary>Format version from the header (6..22).</summary>
+    /// <summary>Format version from the header (5..22).</summary>
     public int FormatVersion { get; private set; }
 
-    /// <summary>Unity engine version string (format 7+; empty otherwise).</summary>
+    /// <summary>Unity engine version string (format 8+; empty otherwise).</summary>
     public string UnityVersion { get; private set; } = string.Empty;
 
     /// <summary>Raw target platform id (format 8+; 0 otherwise).</summary>
@@ -241,11 +245,49 @@ public sealed class SerializedFile
             long fileSize,
             long dataOffset)
         {
-            string unityVersion = string.Empty;
-            if (version >= 7)
+            if (version == 7)
             {
-                unityVersion = r.ReadCString(maxLength: 1024);
+                // Some v7 builds (e.g. Unity 2.5.5b4) omit unityVersion, while UnityPy reads it at >= 7.
+                // Try without the version string first; accept only if metadata ends with zero slack.
+                long startPos = r.Position;
+                try
+                {
+                    SerializedFile withoutString = ParseAllCore(
+                        r, version, bigEndian, metadataEnd, data, name, fileSize, dataOffset,
+                        readVersionString: false);
+                    if (r.Position == metadataEnd)
+                    {
+                        return withoutString;
+                    }
+                }
+                catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException)
+                {
+                    // Fall through and retry with the version string.
+                }
+
+                r.Position = startPos;
+                return ParseAllCore(
+                    r, version, bigEndian, metadataEnd, data, name, fileSize, dataOffset,
+                    readVersionString: true);
             }
+
+            return ParseAllCore(
+                r, version, bigEndian, metadataEnd, data, name, fileSize, dataOffset,
+                readVersionString: version >= 8);
+        }
+
+        private static SerializedFile ParseAllCore(
+            EndianBinaryReader r,
+            int version,
+            bool bigEndian,
+            long metadataEnd,
+            byte[] data,
+            string name,
+            long fileSize,
+            long dataOffset,
+            bool readVersionString)
+        {
+            string unityVersion = readVersionString ? r.ReadCString(maxLength: 1024) : string.Empty;
 
             int targetPlatform = version >= 8 ? r.ReadInt32() : 0;
 

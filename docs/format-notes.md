@@ -577,13 +577,71 @@ bundle. Do not infer contents from these names alone.
 
 Nodes flagged as serialized files (`0x04`, `[verify]`) hold Unity's
 SerializedFile format, read by `src/Uwp.Formats/Serialized/`. The reader
-handles format versions 6 to 22, legacy recursive and blob type trees, object
-tables, and externals. Versions 6, 8 and 9 are checked against real bundles;
-newer versions are written from documentation and still need samples.
+handles format versions 5 to 22, legacy recursive and blob type trees, object
+tables, and externals. Versions 6, 7, 8 and 9 are checked against real bundles;
+version 5 is checked for metadata and object-table layout only (GameObject
+payloads still fail in #93); newer versions are written from documentation and still need samples.
 
 All files seen so far carry type trees. If a sample without type trees turns
 up, its layout will need a per-version type database. AssetRipper has the most
 complete one; use it for cross-checking, not as code to copy.
+
+---
+
+### 9b. Unity 2.x SerializedFile layout (formats 5, 6, 7)
+
+Evidence: `mainData` from three bundles. Shadows Demo (Unity 2.0.2f2, v5, 73954 bytes), Turner
+`main.unity3d` (2.5.5b4, v7, 84519 bytes), Tropical Skiing (2.6.1f3, v6, 41171 bytes). Offsets are
+file offsets in `mainData`.
+
+Header (16 bytes, all u32 big-endian):
+
+| Offset | Field | Shadows (v5) | Turner (v7) | Skiing (v6) |
+|---|---|---|---|---|
+| 0x00 | metadataSize | `0x0000b0f1` (45297) | `0x00008df7` (36343) | `0x00007dbe` (32190) |
+| 0x04 | fileSize | `0x000120e2` (73954) | `0x00014a27` (84519) | `0x0000a0d3` (41171) |
+| 0x08 | version | `5` | `7` | `6` |
+| 0x0c | dataOffset | `0` | `0` | `0` |
+
+There is no endianness byte or reserved field in the header (v9 and later only).
+
+Data region: starts at 0x10 and runs to `fileSize - metadataSize`. Object `byteStart` values are
+absolute, because dataOffset is 0. Object 1 (PlayerSettings, classId 129) starts at 0x10 in all three and
+begins with the company and product names as length-prefixed strings, in the file's byte order
+(shadows `00 00 00 12 "Unity Technologies"` big-endian; turner `06 00 00 00 "Grigon"` little-endian).
+Objects are 8-byte aligned (shadows: 16, 96, 1296; turner: 16, 88, 936).
+
+Metadata region, at `fileSize - metadataSize` (shadows 0x6ff1, turner 0xbc30, skiing 0x2315):
+
+1. Endianness byte: shadows `01` (big-endian), turner `00` and skiing `00` (little-endian). Non-zero means big-endian.
+2. Type count, i32 in the file's byte order (shadows `00 00 00 2d` = 45; turner `29 00 00 00` = 41; skiing `29 00 00 00` = 41).
+3. Types: classId i32, then a legacy recursive tree (no old type hash). Node: cstring type, cstring name, i32 byteSize, i32 index, i32 isArray, i32 version, i32 metaFlag, i32 childCount, then children. Root type is `MonoBehaviour`/`Base` for script types (shadows type 0 classId -384, turner -5, skiing -2).
+4. bigIdEnabled i32, present in v7 to v13 (turner v7: 1; v8 to v13 [verify]). Absent in v5 and v6.
+5. Object count i32, then records: pathId i32, byteStart u32, byteSize u32, typeId i32, classId u16 (v < 16), isDestroyed u16 (v < 11). Object `typeId` is a class id before v13, not a table index.
+6. Externals: count i32, then per entry: empty cstring tempEmpty (v6+), guid 16 bytes, type i32, pathName cstring. Shadows has 23 externals, turner 26, skiing 22.
+7. User information cstring (v5+), empty in all three.
+
+Checked on shadows, and [verify] on turner and skiing: the last field ends
+exactly at `fileSize` (zero slack). A reader that uses the layout above consumes
+the whole metadata region.
+
+**unityVersion string.** It is present from v8. Shadows (v5), turner (v7) and skiing (v6) have none,
+and the type count follows the endianness byte directly. Angry-bots (v8, 3.4.1f5) and the 4.x samples
+(v9) have one. The earlier reader gated the string at v7 or later. On the 2.5.5b4 file it consumed the
+`29 00` (`)` plus NUL) as a one-character version string. The type count then read `00 00 fb ff` as
+little-endian `0xFFFB0000` (-327680), which is the reported error. [verify] Whether
+any v7 build writes a version string: UnityPy's `SerializedFile.py` reads `unityVersion` at
+`version >= 7`, whereas no v7 sample with a string has been seen here. The reader handles both
+v7 layouts by trying without the string first and accepting it only when metadata ends at `metadataEnd`
+with zero slack, otherwise falling back to reading `unityVersion`.
+
+**Targets.** targetPlatform is v8 or later, and bigIdEnabled is v7 to v13 (both unchanged).
+
+**Open, not a format-layout question.** Shadows (v5) parses fully, but 68 of its 80 GameObject payloads
+fail to decode ("Unexpected end of stream while aligning"). Transforms, PlayerSettings and turner
+(v7) decode without errors. Checked and ruled out: removing the post-string pad makes it worse, and skipping the root-node
+alignment changes nothing. The remaining cause is in the v5 GameObject tree or
+its field encodings. Tracked in issue #93.
 
 ---
 
@@ -604,7 +662,7 @@ the SerializedFile format version.
 
 | Bundle era | Container | Typical SerializedFile format | Mono profile | Shim profile |
 |---|---|---|---|---|
-| 2.x (2.5 to 2.6) | `UnityWeb` v1 to v2 | 6 to 8 | .NET 2.0 subset (`mscorlib` 2.0) | `unity2` |
+| 2.x (2.0 to 2.6) | `UnityWeb` v1 to v2 | 5 to 7 | .NET 2.0 subset (`mscorlib` 2.0) | `unity2` |
 | 3.0 to 3.5 | `UnityWeb`/`UnityRaw` v2 to v3 | 8 to 9 | .NET 2.0/3.5 (`mscorlib` 2.0) | `unity3` |
 | 4.0 to 4.7 | `UnityWeb`/`UnityRaw` v3 | 9 to 15 | .NET 2.0/3.5 | `unity4` |
 | 5.0 to 5.3 (last web player era) | `UnityWeb` v3 or `UnityFS` v6 | 14 to 17 | .NET 3.5 | `unity5` |
