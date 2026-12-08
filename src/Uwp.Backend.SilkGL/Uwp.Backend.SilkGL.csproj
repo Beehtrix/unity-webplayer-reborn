@@ -9,6 +9,11 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Uwp.Formats.Tests" />
+    <InternalsVisibleTo Include="Uwp.Backend.SilkGL.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Fallback assets (Assets/). Font: Liberation Sans 2.1.5, SIL OFL 1.1 (see Assets/Fonts/LICENSE-LiberationSans.txt). -->
+    <EmbeddedResource Include="Assets\Fonts\*.ttf;Assets\Textures\*.png" LogicalName="Uwp.Assets.%(Filename)%(Extension)" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Silk.NET.Input" Version="2.23.0" />
