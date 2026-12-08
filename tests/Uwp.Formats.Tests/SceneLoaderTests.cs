@@ -147,14 +147,18 @@ public class SceneLoaderTests
         SceneLoader loader = Open(path, hydrator, out BundleFile bundle);
         using (bundle)
         {
-            // mainData (level 0), level1, level2; the bundle's own level0 file is not used by the web convention.
+            // Build indices: 0 = mainData (globals and bootstrap) + level0, 1 = level1, 2 = level2.
             Assert.Equal(3, loader.LevelCount);
             LoadedScene scene = loader.LoadLevel(0);
+            Assert.Equal("level0", scene.FileName);
 
             UE.GameObject demo = Assert.Single(scene.RootObjects, g => g.name == "DemoControl");
-            UE.GameObject mainCamera = Assert.Single(scene.RootObjects, g => g.name == "Main Camera");
-            Assert.NotNull(mainCamera.GetComponent<UE.Camera>());
-            Assert.Equal("MainCamera", mainCamera.tag);
+            Assert.Contains(scene.RootObjects, g => g.name == "Misc"); // level0's first scene root
+            // mainData carries its own tagged camera; level0 has a second "Main Camera" of its own.
+            var cameras = scene.RootObjects.Where(g => g.name == "Main Camera").ToList();
+            Assert.NotEmpty(cameras);
+            Assert.All(cameras, c => Assert.NotNull(c.GetComponent<UE.Camera>()));
+            Assert.Equal("MainCamera", cameras[0].tag);
 
             GlobalManagers globals = loader.GetGlobalManagers();
             Assert.Equal("Default", globals.Layers[0]);
@@ -501,7 +505,10 @@ internal static class ResourcesFixture
         return Serialize(types, objects, new[] { "sharedassets0.assets" });
     }
 
-    private static byte[] BuildLevel1()
+    private static byte[] BuildLevel1() => SceneFile("Level1Root");
+
+    /// <summary>A serialized level file holding one root GameObject (with a Transform) named <paramref name="rootName"/>.</summary>
+    public static byte[] SceneFile(string rootName)
     {
         var types = new List<TypeDef>
         {
@@ -510,7 +517,7 @@ internal static class ResourcesFixture
         };
         var objects = new List<ObjDef>
         {
-            new(100, 0, GameObjectData("Level1Root", (0, 101))),
+            new(100, 0, GameObjectData(rootName, (0, 101))),
             new(101, 1, TransformData(100, Array.Empty<long>(), 0)),
         };
         return Serialize(types, objects, Array.Empty<string>());

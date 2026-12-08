@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using Uwp.Formats.Bundle;
@@ -69,7 +70,11 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
     /// <summary>Parsed SerializedFiles, in bundle order.</summary>
     public IReadOnlyList<SerializedFile> Files => _files;
 
-    /// <summary>Number of contiguous levels starting at mainData (index 0) and levelN (index N).</summary>
+    /// <summary>
+    /// Number of build indices. With levelN files this is the highest N + 1 (mainData is not counted: it holds the
+    /// global managers and is merged into index 0). Without levelN files the bundle is single-scene: mainData is
+    /// index 0 and the count is 1.
+    /// </summary>
     public int LevelCount { get; }
 
     /// <summary>Creates a loader over a bundle. A context is created from the bundle entries when <paramref name="alc"/> is null.</summary>
@@ -127,20 +132,71 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
         _alc = alc ?? new GameAssemblyLoadContext(entries);
         _tags = ReadTagNames();
 
-        int levels = 0;
-        while (FindFile(levels == 0 ? "mainData" : "level" + levels) is not null)
+        LevelCount = ComputeLevelCount();
+    }
+
+    private const string MainDataName = "mainData";
+
+    /// <summary>True when the bundle has at least one levelN file (multi-scene layout).</summary>
+    private bool _hasLevelFiles;
+
+    private int ComputeLevelCount()
+    {
+        int highest = -1;
+        foreach (SerializedFile file in _files)
         {
-            levels++;
+            if (TryParseLevelFileIndex(file.Name, out int n) && n > highest)
+            {
+                highest = n;
+            }
         }
 
-        LevelCount = levels;
+        _hasLevelFiles = highest >= 0;
+        if (_hasLevelFiles)
+        {
+            return highest + 1;
+        }
+
+        return FindFile(MainDataName) is null ? 0 : 1;
+    }
+
+    /// <summary>
+    /// Parses a canonical 'levelN' name (N without sign or leading zeros) into its build index. Other names, including
+    /// 'mainData' and 'level', are not level files.
+    /// </summary>
+    internal static bool TryParseLevelFileIndex(string name, out int index)
+    {
+        index = -1;
+        string key = NormalizeKey(name);
+        const string prefix = "level";
+        if (!key.StartsWith(prefix, StringComparison.Ordinal) || key.Length == prefix.Length)
+        {
+            return false;
+        }
+
+        string digits = key.Substring(prefix.Length);
+        if (!digits.All(char.IsAsciiDigit) || !int.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out index))
+        {
+            index = -1;
+            return false;
+        }
+
+        if (index.ToString(CultureInfo.InvariantCulture) != digits)
+        {
+            index = -1;
+            return false;
+        }
+
+        return true;
     }
 
     // ---- ISceneLoader ----------------------------------------------------------------------------------------
 
     /// <summary>
-    /// Loads one level. Index 0 is mainData (global managers apply first and the level-0 scene is returned); index N
-    /// is the file named levelN. Returned behaviours are in file order and have not received lifecycle calls.
+    /// Loads one build index. Index N is the file levelN. Index 0 is mainData (global managers and bootstrap objects;
+    /// the global managers apply first) followed by level0 when levelN files exist; a bundle without levelN files is
+    /// single-scene and index 0 is mainData alone. Returned behaviours are in file order and have not received
+    /// lifecycle calls.
     /// </summary>
     public LoadedScene LoadLevel(int index)
     {
@@ -149,13 +205,42 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
             throw new ArgumentOutOfRangeException(nameof(index));
         }
 
-        string name = index == 0 ? "mainData" : "level" + index;
-        SerializedFile? file = FindFile(name);
-        if (file is null)
+        string sceneName = MainDataName;
+        var files = new List<SerializedFile>();
+        if (index == 0)
         {
-            Warn($"bundle has no '{name}' SerializedFile");
-            return new LoadedScene(name, Array.Empty<UE.GameObject>(), Array.Empty<UE.MonoBehaviour>(),
-                Array.Empty<string>());
+            if (FindFile(MainDataName) is { } mainData)
+            {
+                files.Add(mainData);
+            }
+
+            if (_hasLevelFiles && FindFile("level0") is { } level0)
+            {
+                files.Add(level0);
+                sceneName = "level0";
+            }
+
+            if (files.Count == 0)
+            {
+                string message = "bundle has no 'mainData' or 'level0' SerializedFile";
+                Warn(message);
+                return new LoadedScene(sceneName, Array.Empty<UE.GameObject>(), Array.Empty<UE.MonoBehaviour>(),
+                    new[] { message });
+            }
+        }
+        else
+        {
+            sceneName = "level" + index;
+            SerializedFile? file = FindFile(sceneName);
+            if (file is null)
+            {
+                string message = $"bundle has no '{sceneName}' SerializedFile";
+                Warn(message);
+                return new LoadedScene(sceneName, Array.Empty<UE.GameObject>(), Array.Empty<UE.MonoBehaviour>(),
+                    new[] { message });
+            }
+
+            files.Add(file);
         }
 
         lock (_materializeLock)
@@ -171,32 +256,38 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
                 }
 
                 var roots = new List<UE.GameObject>();
-                foreach (ObjectInfo info in file.Objects)
+                foreach (SerializedFile file in files)
                 {
-                    if (info.ClassId == ClassGameObject)
+                    foreach (ObjectInfo info in file.Objects)
                     {
-                        if (Materialize(file, info.PathId) is UE.GameObject go && go.m_Transform.m_Parent is null)
+                        if (info.ClassId == ClassGameObject)
                         {
-                            roots.Add(go);
+                            if (Materialize(file, info.PathId) is UE.GameObject go && go.m_Transform.m_Parent is null)
+                            {
+                                roots.Add(go);
+                            }
                         }
-                    }
-                    else if (info.ClassId == ClassMonoBehaviour)
-                    {
-                        Materialize(file, info.PathId);
+                        else if (info.ClassId == ClassMonoBehaviour)
+                        {
+                            Materialize(file, info.PathId);
+                        }
                     }
                 }
 
                 var behaviours = new List<UE.MonoBehaviour>();
-                foreach (ObjectInfo info in file.Objects)
+                foreach (SerializedFile file in files)
                 {
-                    if (info.ClassId == ClassMonoBehaviour
-                        && _objects.TryGetValue((file, info.PathId), out UE.Object? o) && o is UE.MonoBehaviour mb)
+                    foreach (ObjectInfo info in file.Objects)
                     {
-                        behaviours.Add(mb);
+                        if (info.ClassId == ClassMonoBehaviour
+                            && _objects.TryGetValue((file, info.PathId), out UE.Object? o) && o is UE.MonoBehaviour mb)
+                        {
+                            behaviours.Add(mb);
+                        }
                     }
                 }
 
-                return new LoadedScene(name, roots, behaviours, _warnings.GetRange(start, _warnings.Count - start));
+                return new LoadedScene(sceneName, roots, behaviours, _warnings.GetRange(start, _warnings.Count - start));
             }
             finally
             {

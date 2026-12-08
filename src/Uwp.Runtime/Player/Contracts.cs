@@ -39,7 +39,7 @@ public sealed record LoadedScene(
 
 public interface ISceneLoader
 {
-    /// <summary>Number of loadable levels (web player: mainData holds level 0, then "level1".."levelN").</summary>
+    /// <summary>Number of build indices: highest levelN + 1, or 1 for single-scene bundles (mainData only).</summary>
     int LevelCount { get; }
 
     /// <summary>
