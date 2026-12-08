@@ -76,6 +76,7 @@ namespace UnityEngine
         {
             Object c = (Object)MemberwiseClone();
             c.m_IsDestroyed = false;
+            c.m_IsAsset = false; // a copy of an asset is a scene object
             c.m_InstanceID = ObjectRegistry.Register(c);
             return c;
         }

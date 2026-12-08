@@ -318,7 +318,7 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
             string key = path.Replace('\\', '/').ToLowerInvariant();
             foreach (var e in table)
             {
-                if (e.Path == key && Resolve(e.File, e.Ptr) is { } obj && type.IsInstanceOfType(obj))
+                if (e.Path == key && ResolveAsset(e.File, e.Ptr) is { } obj && type.IsInstanceOfType(obj))
                 {
                     return obj;
                 }
@@ -334,7 +334,7 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
             foreach (var e in table)
             {
                 if ((prefix.Length == 0 || e.Path == prefix || e.Path.StartsWith(prefix + "/", StringComparison.Ordinal))
-                    && Resolve(e.File, e.Ptr) is { } obj && type.IsInstanceOfType(obj))
+                    && ResolveAsset(e.File, e.Ptr) is { } obj && type.IsInstanceOfType(obj))
                 {
                     result.Add(obj);
                 }
@@ -349,6 +349,27 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
     }
 
     // ---- materialization -------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// True while a Resources.Load/LoadAll resolves its object: everything materialized in that window (the prefab
+    /// GameObject, its transforms, components and children) is an asset, not a scene object. Assets never run
+    /// lifecycle messages and are not found by FindObjectsOfType; Instantiate copies them into the scene.
+    /// </summary>
+    private bool _materializingAsset;
+
+    private UE.Object? ResolveAsset(SerializedFile file, PPtr pptr)
+    {
+        bool previous = _materializingAsset;
+        _materializingAsset = true;
+        try
+        {
+            return Resolve(file, pptr);
+        }
+        finally
+        {
+            _materializingAsset = previous;
+        }
+    }
 
     private UE.Object? Materialize(SerializedFile file, long pathId)
     {
@@ -400,6 +421,8 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
         go.m_ActiveSelf = decoded.IsActive;
         go.m_Layer = decoded.Layer;
         go.m_Tag = TagName(decoded.Tag);
+        go.m_IsAsset = _materializingAsset;
+        go.m_Transform.m_IsAsset = _materializingAsset;
         _objects[(file, info.PathId)] = go;
 
         long? transformId = null;
@@ -602,6 +625,7 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
             return null;
         }
 
+        shim.m_IsAsset = _materializingAsset;
         if (shim is UE.Component component && owner is not null)
         {
             component.m_GameObject = owner;
@@ -693,6 +717,7 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver
         }
 
         mb.m_Enabled = TreeValues.Bool(TreeValues.Get(raw, "m_Enabled"), true);
+        mb.m_IsAsset = _materializingAsset;
         _objects[(file, info.PathId)] = mb;
         Hydrate(mb, raw, file, info);
         return mb;

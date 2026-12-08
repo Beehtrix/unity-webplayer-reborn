@@ -78,7 +78,8 @@ namespace UnityEngine
         {
             get
             {
-                if (!m_ActiveSelf) return false;
+                // Assets (prefabs loaded through Resources) are never part of the hierarchy, so they are never active.
+                if (!m_ActiveSelf || m_IsAsset) return false;
                 for (Transform t = m_Transform.m_Parent; (object)t != null; t = t.m_Parent)
                 {
                     if (!t.m_GameObject.m_ActiveSelf) return false;

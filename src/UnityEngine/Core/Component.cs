@@ -36,9 +36,10 @@ namespace UnityEngine
             get { return (object)m_GameObject != null && m_GameObject.activeInHierarchy; }
         }
 
+        /// <summary>Components carry no name of their own in Unity: without an explicit one, <c>name</c> is the GameObject's.</summary>
         internal override string DefaultName()
         {
-            return GetType().Name;
+            return (object)m_GameObject == null ? GetType().Name : m_GameObject.name;
         }
 
         private List<Component> Own()

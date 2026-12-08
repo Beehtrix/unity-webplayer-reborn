@@ -383,7 +383,8 @@ namespace UnityEngine
                 }
                 return _instance;
             }
-            set { _instance = value; }
+            // Assigning a mesh replaces the filter's mesh outright (no instancing), so sharedMesh sees it too.
+            set { _instance = value; _shared = value; }
         }
     }
 
