@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using Uwp.Cli;
 using Uwp.Formats.Bundle;
+using Uwp.Formats.Serialized;
 
 namespace Uwp.Formats.Tests;
 
@@ -19,6 +20,7 @@ public class RealBundleTests
     [InlineData("angry-bots.unity3d")]                // 3.4.1f5, v8, multi-level
     [InlineData("lego-star-wars-yoda-chronicles.unity3d")] // 4.1.2f1, v9
     [InlineData("slender-eight-pages.unity3d")]       // 4.3.4f1, v9
+    [InlineData("ht.cdn.turner.com__ff__big__beta-20111013__main.unity3d")]    // 2.5.5b4, v7, no unityVersion (issue #86)
     public void DumpScene_DecodesEveryObjectWithoutErrors(string bundle)
     {
         string path = TestBundles.Require(bundle);
@@ -44,6 +46,26 @@ public class RealBundleTests
                 }
             }
         }
+    }
+
+    // Issue #86: Unity 2.0.2f2 bundle whose mainData is SerializedFile v5. The metadata, type table and
+    // object table parse exactly (no slack); GameObject payloads still fail to decode (tracked separately).
+    [SkippableFact]
+    public void ShadowsDemo_V5MainDataParsesMetadataAndObjectTable()
+    {
+        string path = TestBundles.Require("unity3d.com__gallery__live-demos__players__shadows.unity3d");
+
+        using FileStream stream = File.OpenRead(path);
+        using BundleFile bundle = BundleReader.Read(stream);
+        BundleEntry main = bundle.FindEntry("mainData")
+            ?? throw new InvalidOperationException("mainData is missing from the directory.");
+
+        SerializedFile file = SerializedFile.Parse(main.ReadAllBytes(), "mainData");
+        Assert.Equal(5, file.FormatVersion);
+        Assert.Equal(string.Empty, file.UnityVersion);
+        Assert.Equal(45, file.Types.Count);
+        Assert.Equal(393, file.Objects.Count);
+        Assert.Equal(23, file.Externals.Count);
     }
 
     // Issue #69: a UnityWeb v6 bundle (LZ4HC blocksInfo after a one-byte header pad, LZMA storage block).

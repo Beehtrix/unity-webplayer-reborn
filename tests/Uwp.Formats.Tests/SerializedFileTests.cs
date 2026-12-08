@@ -52,7 +52,7 @@ public class SerializedFileTests
         Assert.Equal((int)version, file.FormatVersion);
         Assert.Equal(bigEndian, file.IsBigEndian);
         Assert.Equal(version < 13 || trees, file.HasTypeTrees);
-        Assert.Equal(version >= 7 ? spec.UnityVersion : string.Empty, file.UnityVersion);
+        Assert.Equal(version >= 8 ? spec.UnityVersion : string.Empty, file.UnityVersion);
         Assert.Equal(version >= 8 ? spec.TargetPlatform : 0, file.TargetPlatform);
 
         Assert.Equal(spec.Types.Count, file.Types.Count);
@@ -126,7 +126,7 @@ public class SerializedFileTests
 
     [Theory]
     [InlineData(0u)]
-    [InlineData(5u)]
+    [InlineData(4u)]
     [InlineData(23u)]
     public void RejectsVersionsOutsideSupportedRange(uint version)
     {
@@ -187,6 +187,45 @@ public class SerializedFileTests
 
         Assert.Null(file.Types[0].Tree);
         Assert.Throws<NotSupportedException>(() => file.ReadObject(file.Objects[0]));
+    }
+
+    // Unity 2.x layout (format 5 and 7 samples): the metadata starts at fileSize - metadataSize with the
+    // endianness byte, and the type count follows it directly (no unityVersion or targetPlatform).
+    [Theory]
+    [InlineData(5u, true)]
+    [InlineData(5u, false)]
+    [InlineData(7u, true)]
+    [InlineData(7u, false)]
+    public void Unity2MetadataHasNoVersionStringAndCountFollowsEndiannessByte(uint version, bool bigEndian)
+    {
+        SerializedSpec spec = SerializedSpec.Standard(version, bigEndian, trees: true);
+        byte[] bytes = SerializedFileBuilder.Build(spec);
+
+        int metadataSize = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(0, 4));
+        int metaStart = bytes.Length - metadataSize;
+        Assert.Equal(bigEndian ? 1 : 0, bytes[metaStart]);
+
+        int countOffset = metaStart + 1;
+        int count = bigEndian
+            ? (bytes[countOffset] << 24) | (bytes[countOffset + 1] << 16) | (bytes[countOffset + 2] << 8) | bytes[countOffset + 3]
+            : BitConverter.ToInt32(bytes, countOffset);
+        Assert.Equal(spec.Types.Count, count);
+
+        SerializedFile file = SerializedFile.Parse(bytes, "unity2");
+        Assert.Equal(string.Empty, file.UnityVersion);
+        Assert.Equal(0, file.TargetPlatform);
+        Assert.Equal(spec.Objects.Count, file.Objects.Count);
+        Assert.Equal(spec.UserInfo, file.UserInformation);
+    }
+
+    [Fact]
+    public void Version8StillCarriesUnityVersionString()
+    {
+        byte[] bytes = SerializedFileBuilder.Build(SerializedSpec.Standard(8, bigEndian: true, trees: true));
+        SerializedFile file = SerializedFile.Parse(bytes, "v8");
+
+        Assert.Equal("2020.3.0f1", file.UnityVersion);
+        Assert.Equal(19, file.TargetPlatform);
     }
 }
 
@@ -334,22 +373,28 @@ internal static class SerializedFileBuilder
         return f.ToArray();
     }
 
-    /// <summary>Pre-v9 layout: 16-byte header, object data, then metadata (endianness byte first) at the end.</summary>
+    /// <summary>
+    /// Pre-v9 layout, as in the 2.x samples: 16-byte header with dataOffset 0, object data starting at
+    /// file offset 16 (byteStart values are absolute), then metadata (endianness byte first) at the end.
+    /// </summary>
     private static byte[] BuildPreV9(SerializedSpec spec, long[] starts, bool treeFlag, bool be)
     {
+        const int dataStart = 16;
+        long[] absoluteStarts = starts.Select(s => s + dataStart).ToArray();
+
         var meta = new Sink(be);
         meta.U8(be ? 1 : 0);
-        WriteMetadata(meta, spec, starts, treeFlag);
+        WriteMetadata(meta, spec, absoluteStarts, treeFlag);
         byte[] metaBytes = meta.ToArray();
 
         long dataLength = spec.Objects.Sum(o => (long)o.Data.Length);
-        long fileSize = 16 + dataLength + metaBytes.Length;
+        long fileSize = dataStart + dataLength + metaBytes.Length;
 
         var f = new Sink(be);
         f.Num(metaBytes.Length, 4, bigEndian: true);
         f.Num(fileSize, 4, bigEndian: true);
         f.Num(spec.Version, 4, bigEndian: true);
-        f.Num(16, 4, bigEndian: true);
+        f.Num(0, 4, bigEndian: true); // dataOffset is 0 in the 2.x samples
         foreach (SerializedSpec.ObjectSpec o in spec.Objects)
         {
             f.Bytes(o.Data);
@@ -363,7 +408,7 @@ internal static class SerializedFileBuilder
     {
         uint v = spec.Version;
 
-        if (v >= 7)
+        if (v >= 8)
         {
             m.CString(spec.UnityVersion);
         }
