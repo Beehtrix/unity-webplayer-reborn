@@ -8,5 +8,6 @@
   <ItemGroup>
     <ProjectReference Include="..\Uwp.Formats\Uwp.Formats.csproj" />
     <ProjectReference Include="..\Uwp.Runtime\Uwp.Runtime.csproj" />
+    <ProjectReference Include="..\Uwp.Backend.SilkGL\Uwp.Backend.SilkGL.csproj" />
   </ItemGroup>
 </Project>
