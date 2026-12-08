@@ -557,8 +557,9 @@ bundle. Do not infer contents from these names alone.
 Nodes flagged as serialized files (`0x04`, `[verify]`) hold Unity's
 SerializedFile format, read by `src/Uwp.Formats/Serialized/`. The reader
 handles format versions 5 to 22, legacy recursive and blob type trees, object
-tables, and externals. Versions 5, 6, 7, 8 and 9 are checked against real bundles;
-newer versions are written from documentation and still need samples.
+tables, and externals. Versions 6, 7, 8 and 9 are checked against real bundles;
+version 5 is checked for metadata and object-table layout only (GameObject
+payloads still fail in #93); newer versions are written from documentation and still need samples.
 
 All files seen so far carry type trees. If a sample without type trees turns
 up, its layout will need a per-version type database. AssetRipper has the most
@@ -594,20 +595,24 @@ Metadata region, at `fileSize - metadataSize` (shadows 0x6ff1, turner 0xbc30, sk
 1. Endianness byte: shadows `01` (big-endian), turner `00` and skiing `00` (little-endian). Non-zero means big-endian.
 2. Type count, i32 in the file's byte order (shadows `00 00 00 2d` = 45; turner `29 00 00 00` = 41; skiing `29 00 00 00` = 41).
 3. Types: classId i32, then a legacy recursive tree (no old type hash). Node: cstring type, cstring name, i32 byteSize, i32 index, i32 isArray, i32 version, i32 metaFlag, i32 childCount, then children. Root type is `MonoBehaviour`/`Base` for script types (shadows type 0 classId -384, turner -5, skiing -2).
-4. bigIdEnabled i32, present in v7 only (turner: 1). Absent in v5 and v6.
+4. bigIdEnabled i32, present in v7 to v13 (turner v7: 1; v8 to v13 [verify]). Absent in v5 and v6.
 5. Object count i32, then records: pathId i32, byteStart u32, byteSize u32, typeId i32, classId u16 (v < 16), isDestroyed u16 (v < 11). Object `typeId` is a class id before v13, not a table index.
 6. Externals: count i32, then per entry: empty cstring tempEmpty (v6+), guid 16 bytes, type i32, pathName cstring. Shadows has 23 externals, turner 26, skiing 22.
 7. User information cstring (v5+), empty in all three.
 
-Checked on all three: the last field ends exactly at `fileSize` (zero slack). A reader that uses the
-layout above consumes the whole metadata region.
+Checked on shadows, and [verify] on turner and skiing: the last field ends
+exactly at `fileSize` (zero slack). A reader that uses the layout above consumes
+the whole metadata region.
 
 **unityVersion string.** It is present from v8. Shadows (v5), turner (v7) and skiing (v6) have none,
 and the type count follows the endianness byte directly. Angry-bots (v8, 3.4.1f5) and the 4.x samples
 (v9) have one. The earlier reader gated the string at v7 or later. On the 2.5.5b4 file it consumed the
 `29 00` (`)` plus NUL) as a one-character version string. The type count then read `00 00 fb ff` as
-little-endian `0xFFFB0000` (-327680), which is the reported error. The gate is v8 or later. No v7 sample
-with a version string has been seen, so a Unity 3.0 v7 file would need checking.
+little-endian `0xFFFB0000` (-327680), which is the reported error. [verify] Whether
+any v7 build writes a version string: UnityPy's `SerializedFile.py` reads `unityVersion` at
+`version >= 7`, whereas no v7 sample with a string has been seen here. The reader handles both
+v7 layouts by trying without the string first and accepting it only when metadata ends at `metadataEnd`
+with zero slack, otherwise falling back to reading `unityVersion`.
 
 **Targets.** targetPlatform is v8 or later, and bigIdEnabled is v7 to v13 (both unchanged).
 

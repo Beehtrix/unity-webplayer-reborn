@@ -245,13 +245,49 @@ public sealed class SerializedFile
             long fileSize,
             long dataOffset)
         {
-            string unityVersion = string.Empty;
-            // Gate verified on samples: the 2.5.5b4 file (v7) has no version string and its type count
-            // follows the endianness byte directly; the 3.4.1f5 file (v8) has one.
-            if (version >= 8)
+            if (version == 7)
             {
-                unityVersion = r.ReadCString(maxLength: 1024);
+                // Some v7 builds (e.g. Unity 2.5.5b4) omit unityVersion, while UnityPy reads it at >= 7.
+                // Try without the version string first; accept only if metadata ends with zero slack.
+                long startPos = r.Position;
+                try
+                {
+                    SerializedFile withoutString = ParseAllCore(
+                        r, version, bigEndian, metadataEnd, data, name, fileSize, dataOffset,
+                        readVersionString: false);
+                    if (r.Position == metadataEnd)
+                    {
+                        return withoutString;
+                    }
+                }
+                catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException)
+                {
+                    // Fall through and retry with the version string.
+                }
+
+                r.Position = startPos;
+                return ParseAllCore(
+                    r, version, bigEndian, metadataEnd, data, name, fileSize, dataOffset,
+                    readVersionString: true);
             }
+
+            return ParseAllCore(
+                r, version, bigEndian, metadataEnd, data, name, fileSize, dataOffset,
+                readVersionString: version >= 8);
+        }
+
+        private static SerializedFile ParseAllCore(
+            EndianBinaryReader r,
+            int version,
+            bool bigEndian,
+            long metadataEnd,
+            byte[] data,
+            string name,
+            long fileSize,
+            long dataOffset,
+            bool readVersionString)
+        {
+            string unityVersion = readVersionString ? r.ReadCString(maxLength: 1024) : string.Empty;
 
             int targetPlatform = version >= 8 ? r.ReadInt32() : 0;
 

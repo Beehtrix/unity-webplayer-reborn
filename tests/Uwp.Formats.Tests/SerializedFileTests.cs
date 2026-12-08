@@ -227,6 +227,39 @@ public class SerializedFileTests
         Assert.Equal("2020.3.0f1", file.UnityVersion);
         Assert.Equal(19, file.TargetPlatform);
     }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public void Version7_ParsesBothWithoutAndWithVersionString(bool includeVersionString, bool bigEndian)
+    {
+        SerializedSpec baseSpec = SerializedSpec.Standard(7, bigEndian, trees: true);
+        SerializedSpec spec = includeVersionString
+            ? new SerializedSpec
+            {
+                Version = baseSpec.Version,
+                BigEndian = baseSpec.BigEndian,
+                EnableTypeTree = baseSpec.EnableTypeTree,
+                UnityVersion = "3.0.0f5",
+                ForceVersionString = true,
+                TargetPlatform = baseSpec.TargetPlatform,
+                UserInfo = baseSpec.UserInfo,
+                Types = baseSpec.Types,
+                Objects = baseSpec.Objects,
+                Externals = baseSpec.Externals,
+            }
+            : baseSpec;
+
+        byte[] bytes = SerializedFileBuilder.Build(spec);
+        SerializedFile file = SerializedFile.Parse(bytes, "v7");
+
+        Assert.Equal(includeVersionString ? "3.0.0f5" : string.Empty, file.UnityVersion);
+        Assert.Equal(0, file.TargetPlatform);
+        Assert.Equal(spec.Objects.Count, file.Objects.Count);
+        Assert.Equal(spec.UserInfo, file.UserInformation);
+    }
 }
 
 /// <summary>Description of a synthetic SerializedFile. Every object's payload is one int32 (m_Value).</summary>
@@ -240,6 +273,7 @@ internal sealed class SerializedSpec
     public bool BigEndian { get; init; }
     public bool EnableTypeTree { get; init; }
     public string UnityVersion { get; init; } = "2020.3.0f1";
+    public bool ForceVersionString { get; init; }
     public int TargetPlatform { get; init; } = 19;
     public string UserInfo { get; init; } = "test user info";
     public List<TypeSpec> Types { get; init; } = new();
@@ -408,7 +442,7 @@ internal static class SerializedFileBuilder
     {
         uint v = spec.Version;
 
-        if (v >= 8)
+        if (v >= 8 || spec.ForceVersionString)
         {
             m.CString(spec.UnityVersion);
         }
