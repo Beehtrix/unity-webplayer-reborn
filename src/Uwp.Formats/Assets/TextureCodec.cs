@@ -53,6 +53,7 @@ public static class TextureCodec
     {
         int need = LevelByteSize(format, width, height);
         long rgbaLen = (long)width * height * 4;
+        // Bounding rgbaLen by Array.MaxLength ensures width * height * 4 fits in int, so i * 4 indexing below cannot overflow.
         if (need <= 0 || rgbaLen <= 0 || rgbaLen > Array.MaxLength || !IsSupported(format) || data.Length < need)
         {
             return null;
