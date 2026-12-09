@@ -85,6 +85,11 @@ namespace UnityEngine
             GuiLayoutEngine.BeginArea(screenRect);
         }
 
+        public static void BeginArea(Rect screenRect, string text, GUIStyle style)
+        {
+            GuiLayoutEngine.BeginArea(screenRect);
+        }
+
         public static void EndArea()
         {
             GuiLayoutEngine.EndArea();
@@ -131,6 +136,24 @@ namespace UnityEngine
         public static void Label(GUIContent content, params GUILayoutOption[] options)
         {
             GUI.DrawLabel(GUILayoutUtility.GetRect(content, GuiSkinLabel(), options), content, GuiSkinLabel());
+        }
+
+        // GUIStyle overloads: a style name in a call such as GUILayout.Label(text, "box") reaches these through GUIStyle's implicit conversion.
+        public static void Label(string text, GUIStyle style, params GUILayoutOption[] options)
+        {
+            GUIContent content = new GUIContent(text);
+            GUI.DrawLabel(GUILayoutUtility.GetRect(content, style, options), content, style);
+        }
+
+        public static bool Button(string text, GUIStyle style, params GUILayoutOption[] options)
+        {
+            GUIContent content = new GUIContent(text);
+            return GUI.DoButton(GUILayoutUtility.GetRect(content, style, options), content, style);
+        }
+
+        public static bool Button(GUIContent content, GUIStyle style, params GUILayoutOption[] options)
+        {
+            return GUI.DoButton(GUILayoutUtility.GetRect(content, style, options), content, style);
         }
 
         public static void Box(string text, params GUILayoutOption[] options)
