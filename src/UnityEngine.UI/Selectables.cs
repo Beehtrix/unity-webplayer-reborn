@@ -86,13 +86,8 @@ namespace UnityEngine.UI
     {
         private bool _isOn;
 
-        private ToggleEvent _onValueChanged = new ToggleEvent();
-
-        public ToggleEvent onValueChanged
-        {
-            get { return _onValueChanged; }
-            set { _onValueChanged = value; }
-        }
+        // Public field, not a property: uGUI 4.6 declares it as a field and game assemblies bind it as one.
+        public ToggleEvent onValueChanged = new ToggleEvent();
 
         public ToggleGroup group { get; set; }
 
