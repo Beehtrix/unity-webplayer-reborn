@@ -25,8 +25,9 @@ namespace UnityEngine.UI
             Shrink = 2,
         }
 
-        private float m_ReferencePixelsPerUnit = 100f;
-        private Vector2 m_ReferenceResolution = new Vector2(800f, 600f);
+        // uGUI 4.6 declares these as protected serialized fields; game subclasses bind them directly.
+        protected float m_ReferencePixelsPerUnit = 100f;
+        protected Vector2 m_ReferenceResolution = new Vector2(800f, 600f);
 
         public float referencePixelsPerUnit
         {
