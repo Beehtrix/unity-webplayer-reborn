@@ -2,6 +2,7 @@
 // (GUIElement / GUIText / GUITexture).
 
 using System;
+using System.Collections.Generic;
 
 namespace UnityEngine
 {
@@ -176,6 +177,32 @@ namespace UnityEngine
             normal.textColor = other.normal.textColor;
         }
 
+        /// <summary>
+        /// Resolves a style name through the current <see cref="GUI.skin"/>, so GUILayout.Label(text, "box") works.
+        /// An unknown or null/empty name logs an error (once per name) and returns a blank fallback style; it never throws.
+        /// [verify] The fallback (blank style named after the request) and the error wording are not confirmed against Unity.
+        /// </summary>
+        public static implicit operator GUIStyle(string str)
+        {
+            string name = str ?? string.Empty;
+            GUIStyle style = GUI.skin.GetStyle(name);
+            if (style != null) return style;
+
+            ReportMissingStyleOnce(name);
+            return new GUIStyle { name = name };
+        }
+
+        private static readonly HashSet<string> ReportedMissingStyles = new HashSet<string>();
+
+        private static void ReportMissingStyleOnce(string name)
+        {
+            lock (ReportedMissingStyles)
+            {
+                if (!ReportedMissingStyles.Add(name)) return;
+            }
+            Debug.LogError("Unable to find style '" + name + "' in the current GUI skin.");
+        }
+
         public string name { get; set; }
 
         public GUIStyleState normal { get; set; }
@@ -304,12 +331,36 @@ namespace UnityEngine
             set { _customStyles = value ?? new GUIStyle[0]; }
         }
 
-        /// <summary>Returns the custom style with this name, or null.</summary>
+        /// <summary>
+        /// Returns the style with this name, or null. Custom styles are searched first, then the built-in
+        /// styles by their default-skin names ("box", "button", ...). Does not log; the GUIStyle string conversion does.
+        /// [verify] Built-in names and their lowercase spelling follow Unity's default skin and are unconfirmed.
+        /// </summary>
         public GUIStyle GetStyle(string styleName)
         {
+            if (string.IsNullOrEmpty(styleName)) return null;
             foreach (GUIStyle s in _customStyles)
                 if (s != null && s.name == styleName) return s;
-            return null;
+            return FindBuiltInStyle(styleName);
+        }
+
+        private GUIStyle FindBuiltInStyle(string styleName)
+        {
+            switch (styleName)
+            {
+                case "box": return _box;
+                case "button": return _button;
+                case "label": return _label;
+                case "textfield": return _textField;
+                case "textarea": return _textArea;
+                case "toggle": return _toggle;
+                case "window": return _window;
+                case "horizontalslider": return _horizontalSlider;
+                case "horizontalsliderthumb": return _horizontalSliderThumb;
+                case "verticalslider": return _verticalSlider;
+                case "verticalsliderthumb": return _verticalSliderThumb;
+                default: return null;
+            }
         }
     }
 
