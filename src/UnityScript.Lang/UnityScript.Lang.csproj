@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Clean-room UnityScript.Lang stand-in (API surface only, written from the MemberRefs the games call).
+    AssemblyName and version must stay "UnityScript.Lang" 1.0.0.0 so game references bind to it.
+  -->
+  <PropertyGroup>
+    <AssemblyName>UnityScript.Lang</AssemblyName>
+    <RootNamespace>UnityScript.Lang</RootNamespace>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\UnityEngine\UnityEngine.csproj" />
+    <ProjectReference Include="..\Boo.Lang\Boo.Lang.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Lang.Stubs.Tests" />
+  </ItemGroup>
+</Project>

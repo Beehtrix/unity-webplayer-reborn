@@ -45,6 +45,12 @@ public enum AssemblyResolutionDecision
     /// <summary>The <c>Uwp.Runtime</c> assembly name was bound to the BCL compat helpers.</summary>
     CompatAlias,
 
+    /// <summary>
+    /// <c>Boo.Lang</c> or <c>UnityScript.Lang</c> was requested and the bundle ships no usable copy, so the clean-room
+    /// stand-in from <see cref="LangStubs"/> was bound.
+    /// </summary>
+    StubAlias,
+
     /// <summary>A bundle entry is not a CLI (managed) image and was ignored.</summary>
     SkippedNotManaged,
 
@@ -78,6 +84,8 @@ public sealed record BundleAssemblyImage(string EntryPath, string AssemblyName, 
 /// context, matched by simple name (version ignored). Those names are never loaded from the bundle.</item>
 /// <item>Any other simple name with a matching bundle entry (matched by the assembly's internal name or by file name,
 /// with spaces, hyphens and underscores ignored) &#8594; loaded from bundle bytes into this context.</item>
+/// <item><c>Boo.Lang</c> and <c>UnityScript.Lang</c> with no exact bundle entry &#8594; the clean-room stubs
+/// (<see cref="LangStubs"/>), shared from the default context.</item>
 /// <item>Otherwise &#8594; null (not found).</item>
 /// </list>
 /// Bundle entries whose file name is UnityEngine*, mscorlib, System*, Mono* or netstandard* are denied before
@@ -346,6 +354,16 @@ public sealed class GameAssemblyLoadContext : AssemblyLoadContext
                 }
 
                 return LoadImageLocked(image, requested, $"bundle entry {image.EntryPath}");
+            }
+
+            // Unity ships these two runtimes beside the player, so bundles often reference them without including them.
+            // A bundle's own copy (checked above) always wins; the stub is only used when there is none.
+            Assembly? stub = LangStubs.Find(simple);
+            if (stub is not null)
+            {
+                Record(requested, AssemblyResolutionDecision.StubAlias, stub.FullName,
+                    "bundle ships no exact copy; clean-room stub bound");
+                return stub;
             }
 
             if (_stemByKey.TryGetValue(key, out BundleAssemblyImage? stemImage))
