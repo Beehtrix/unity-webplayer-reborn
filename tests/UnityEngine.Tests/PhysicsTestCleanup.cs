@@ -12,6 +12,12 @@ namespace UnityEngine.Tests
     /// constructed. Install one as a field, call Dispose from the class's IDisposable teardown, and
     /// the class leaves the registry as empty as it found it. Objects that were already live before
     /// the instance (none, when every class cleans up) are left alone.
+    /// <para>
+    /// Requires serial test execution. The snapshot is process-wide, so under parallel collections
+    /// Dispose would destroy another collection's in-flight objects. The assembly is serial via
+    /// [assembly: CollectionBehavior(DisableTestParallelization = true)] in PhysicsAudioAnimTests.cs;
+    /// keep that attribute if parallelization is ever enabled, or redesign this helper first.
+    /// </para>
     /// </summary>
     internal sealed class PhysicsTestCleanup : IDisposable
     {
@@ -32,6 +38,8 @@ namespace UnityEngine.Tests
 
         public void Dispose()
         {
+            // Destroyed entries are skipped before Contains: UnityEngine.Object.Equals is destroyed-aware
+            // (src/UnityEngine/Core/Object.cs:87-94), so a destroyed member could compare equal to a live one.
             foreach (Collider c in PhysicsRegistry.Colliders.ToArray())
             {
                 if ((object)c == null || c.IsDestroyed || _colliders.Contains(c)) continue;
