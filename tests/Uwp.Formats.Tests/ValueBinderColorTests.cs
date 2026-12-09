@@ -76,9 +76,18 @@ public class ValueBinderColorTests
         Assert.True(binder.TryConvert(Node("ColorRGBA", ("rgba", 0x6DFF0000u)), typeof(UE.Color), out object? planetBlue));
         AssertColor(0f, 0f, 1f, 0x6D / 255f, (UE.Color)planetBlue!);
 
-        // Colossal Catastrophe (4.5.3f3) mainData Fire ParticleSystem key1 = 0xFF006FFF -> fiery orange (255, 111, 0, 255).
+        // Colossal Catastrophe (4.5.3f3) mainData Fire ParticleSystem three-key ramp (pale yellow -> orange -> red):
+        // key0 = 0x0074F5FF -> pale yellow (255, 245, 116, 0) — also exercises a == 0 with non-zero RGB.
+        Assert.True(binder.TryConvert(Node("ColorRGBA", ("rgba", 0x0074F5FFu)), typeof(UE.Color), out object? fireYellow));
+        AssertColor(1f, 0xF5 / 255f, 0x74 / 255f, 0f, (UE.Color)fireYellow!);
+
+        // key1 = 0xFF006FFF -> fiery orange (255, 111, 0, 255).
         Assert.True(binder.TryConvert(Node("ColorRGBA", ("rgba", 0xFF006FFFu)), typeof(UE.Color), out object? fireOrange));
         AssertColor(1f, 0x6F / 255f, 0f, 1f, (UE.Color)fireOrange!);
+
+        // key2 = 0x000000FF -> pure red fading out (255, 0, 0, 0).
+        Assert.True(binder.TryConvert(Node("ColorRGBA", ("rgba", 0x000000FFu)), typeof(UE.Color), out object? fireRed));
+        AssertColor(1f, 0f, 0f, 0f, (UE.Color)fireRed!);
     }
 
     [Fact]
