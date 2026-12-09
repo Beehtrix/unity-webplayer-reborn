@@ -21,6 +21,7 @@ public class RealBundleTests
     [InlineData("lego-star-wars-yoda-chronicles.unity3d")] // 4.1.2f1, v9
     [InlineData("slender-eight-pages.unity3d")]       // 4.3.4f1, v9
     [InlineData("ht.cdn.turner.com__ff__big__beta-20111013__main.unity3d")]    // 2.5.5b4, v7, no unityVersion (issue #86)
+    [InlineData("unity3d.com__gallery__live-demos__players__shadows.unity3d")] // 2.0.2f2, v5, unaligned strings (issue #93)
     public void DumpScene_DecodesEveryObjectWithoutErrors(string bundle)
     {
         string path = TestBundles.Require(bundle);
@@ -48,8 +49,8 @@ public class RealBundleTests
         }
     }
 
-    // Issue #86: Unity 2.0.2f2 bundle whose mainData is SerializedFile v5. The metadata, type table and
-    // object table parse exactly (no slack); GameObject payloads still fail to decode (tracked separately).
+    // Issues #86 & #93: Unity 2.0.2f2 bundle whose mainData is SerializedFile v5. Metadata, type table,
+    // object table, and all 393 object payloads (including all 80 GameObjects) decode without errors.
     [SkippableFact]
     public void ShadowsDemo_V5MainDataParsesMetadataAndObjectTable()
     {
@@ -66,6 +67,21 @@ public class RealBundleTests
         Assert.Equal(45, file.Types.Count);
         Assert.Equal(393, file.Objects.Count);
         Assert.Equal(23, file.Externals.Count);
+
+        int gameObjectCount = 0;
+        foreach (ObjectInfo obj in file.Objects)
+        {
+            object? decoded = file.ReadObject(obj);
+            Assert.NotNull(decoded);
+            if (obj.ClassId == 1)
+            {
+                gameObjectCount++;
+                var go = Assert.IsType<TypeTreeObject>(decoded);
+                Assert.IsType<string>(go["m_Name"]);
+            }
+        }
+
+        Assert.Equal(80, gameObjectCount);
     }
 
     // Issue #69: a UnityWeb v6 bundle (LZ4HC blocksInfo after a one-byte header pad, LZMA storage block).
