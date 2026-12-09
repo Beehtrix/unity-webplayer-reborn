@@ -367,6 +367,7 @@ internal static class ResourcesFixture
     private const int ClassMonoBehaviour = 114;
     private const int ClassMonoScript = 115;
     private const int ClassResourceManager = 147;
+    private const int ClassInputManager = 13;
 
     private static readonly ImmutableArray<byte> MscorlibPublicKeyToken =
         ImmutableArray.Create<byte>(0xB7, 0x7A, 0x5C, 0x56, 0x19, 0x34, 0xE0, 0x89);
@@ -494,6 +495,104 @@ internal static class ResourcesFixture
             ("level0", BuildLevel0()),
             ("sharedassets0.assets", BuildSharedAssets()),
         };
+
+    /// <summary>
+    /// Boot-managers bundle (#116): mainData holds the InputManager (axes "CameraToggle" and "Gather Coins") and a
+    /// scene root "MainRoot"; level0 and level1 are plain scenes ("Level1Root", "Level2Root") with no managers.
+    /// Level index 1 is file level0, index 2 is file level1.
+    /// </summary>
+    public static IReadOnlyList<(string name, byte[] data)> BuildManagerBootEntries() =>
+        new (string, byte[])[]
+        {
+            ("mainData", BuildManagerMainData()),
+            ("level0", BuildPlainScene("Level1Root", 100)),
+            ("level1", BuildPlainScene("Level2Root", 300)),
+        };
+
+    /// <summary>InputManager type tree: m_Axes is an array of AxisDefinition records (fields as the real class lays them out).</summary>
+    private static readonly IReadOnlyList<TreeNode> InputManagerTree = BuildInputManagerTree();
+
+    private static IReadOnlyList<TreeNode> BuildInputManagerTree()
+    {
+        var nodes = new List<TreeNode>
+        {
+            new("InputManager", "Base", 0),
+            new("vector", "m_Axes", 1),
+            new("Array", "Array", 2, -1, 1),
+            new("int", "size", 3, 4),
+            new("AxisDefinition", "data", 3),
+        };
+        foreach (string field in new[] { "m_Name", "descriptiveName", "negativeButton", "positiveButton", "altNegativeButton", "altPositiveButton" })
+        {
+            nodes.Add(new("string", field, 4));
+            nodes.Add(new("Array", "Array", 5, -1, 1, AlignFlag));
+            nodes.Add(new("int", "size", 6, 4));
+            nodes.Add(new("char", "data", 6, 1));
+        }
+
+        nodes.Add(new("float", "gravity", 4, 4));
+        nodes.Add(new("float", "dead", 4, 4));
+        nodes.Add(new("float", "sensitivity", 4, 4));
+        nodes.Add(new("int", "type", 4, 4));
+        nodes.Add(new("int", "axis", 4, 4));
+        nodes.Add(new("int", "joyNum", 4, 4));
+        return nodes;
+    }
+
+    private static byte[] InputManagerData(params string[] axisNames)
+    {
+        var s = new ByteSink(0);
+        s.I32(axisNames.Length);
+        foreach (string name in axisNames)
+        {
+            s.Str(name);
+            s.Str(string.Empty); // descriptiveName
+            s.Str(string.Empty); // negativeButton
+            s.Str(string.Empty); // positiveButton
+            s.Str(string.Empty); // altNegativeButton
+            s.Str(string.Empty); // altPositiveButton
+            s.F32(3f);           // gravity
+            s.F32(0.001f);       // dead
+            s.F32(3f);           // sensitivity
+            s.I32(0);            // type: KeyOrMouseButton
+            s.I32(1);            // axis
+            s.I32(0);            // joyNum
+        }
+
+        return s.ToArray();
+    }
+
+    private static byte[] BuildManagerMainData()
+    {
+        var types = new List<TypeDef>
+        {
+            new(ClassInputManager, InputManagerTree),
+            new(ClassGameObject, GameObjectTree),
+            new(ClassTransform, TransformTree),
+        };
+        var objects = new List<ObjDef>
+        {
+            new(1, 0, InputManagerData("CameraToggle", "Gather Coins")),
+            new(200, 1, GameObjectData("MainRoot", (0, 201))),
+            new(201, 2, TransformData(200, Array.Empty<long>(), 0)),
+        };
+        return Serialize(types, objects, Array.Empty<string>());
+    }
+
+    private static byte[] BuildPlainScene(string rootName, long rootId)
+    {
+        var types = new List<TypeDef>
+        {
+            new(ClassGameObject, GameObjectTree),
+            new(ClassTransform, TransformTree),
+        };
+        var objects = new List<ObjDef>
+        {
+            new(rootId, 0, GameObjectData(rootName, (0, rootId + 1))),
+            new(rootId + 1, 1, TransformData(rootId, Array.Empty<long>(), 0)),
+        };
+        return Serialize(types, objects, Array.Empty<string>());
+    }
 
     private static byte[] BuildMainData()
     {
@@ -794,6 +893,7 @@ internal static class ResourcesFixture
         public void I32(int v) => U32((uint)v);
         public void U32(uint v) { U8((byte)v); U8((byte)(v >> 8)); U8((byte)(v >> 16)); U8((byte)(v >> 24)); }
         public void I64(long v) { U32((uint)v); U32((uint)(v >> 32)); }
+        public void F32(float v) => U32(BitConverter.SingleToUInt32Bits(v));
         public void Bytes(byte[] data) => _ms.Write(data, 0, data.Length);
         public void CString(string text) { Bytes(Encoding.UTF8.GetBytes(text)); U8(0); }
         public void Align(int n) { while (((_baseOffset + (int)_ms.Length) & (n - 1)) != 0) U8(0); }

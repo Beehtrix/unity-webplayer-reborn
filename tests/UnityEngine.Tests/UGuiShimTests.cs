@@ -351,5 +351,72 @@ namespace UnityEngine.Tests
             data.Use();
             Assert.True(data.used);
         }
+
+        private sealed class ScalerSubclass : CanvasScaler
+        {
+            // Game subclasses read and write the uGUI reference fields directly; this compiles only if they are protected.
+            public Vector2 ReadResolution() => m_ReferenceResolution;
+
+            public float ReadPixelsPerUnit() => m_ReferencePixelsPerUnit;
+
+            public void WriteResolution(Vector2 v) => m_ReferenceResolution = v;
+        }
+
+        [Fact]
+        public void Toggle_OnValueChanged_IsPublicInstanceFieldOfToggleEvent()
+        {
+            System.Reflection.FieldInfo field = typeof(Toggle).GetField(
+                "onValueChanged", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+
+            Assert.NotNull(field);
+            Assert.Equal(typeof(Toggle.ToggleEvent), field!.FieldType);
+            Assert.Null(typeof(Toggle).GetProperty("onValueChanged"));
+        }
+
+        [Fact]
+        public void Toggle_ToggleEvent_IsSerializableUnityEventOfBool()
+        {
+            Assert.Equal(typeof(UnityEvent<bool>), typeof(Toggle.ToggleEvent).BaseType);
+            Assert.True(typeof(Toggle.ToggleEvent).IsDefined(typeof(System.SerializableAttribute), inherit: false));
+        }
+
+        [Fact]
+        public void Toggle_OnValueChanged_IsNeverNullOnNewToggle()
+        {
+            var toggle = new Toggle();
+
+            Assert.NotNull(toggle.onValueChanged);
+            toggle.isOn = true;
+            toggle.isOn = false;
+        }
+
+        [Fact]
+        public void CanvasScaler_ReferenceFields_AreProtectedInstanceFieldsOfCorrectTypes()
+        {
+            const System.Reflection.BindingFlags flags =
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+
+            System.Reflection.FieldInfo resolution = typeof(CanvasScaler).GetField("m_ReferenceResolution", flags);
+            System.Reflection.FieldInfo ppu = typeof(CanvasScaler).GetField("m_ReferencePixelsPerUnit", flags);
+
+            Assert.NotNull(resolution);
+            Assert.True(resolution!.IsFamily);
+            Assert.Equal(typeof(Vector2), resolution.FieldType);
+
+            Assert.NotNull(ppu);
+            Assert.True(ppu!.IsFamily);
+            Assert.Equal(typeof(float), ppu.FieldType);
+        }
+
+        [Fact]
+        public void CanvasScaler_ReferenceFields_AreReadableAndWritableFromSubclass()
+        {
+            var scaler = new ScalerSubclass();
+            Assert.Equal(new Vector2(800f, 600f), scaler.ReadResolution());
+            Assert.Equal(100f, scaler.ReadPixelsPerUnit());
+
+            scaler.WriteResolution(new Vector2(1280f, 720f));
+            Assert.Equal(new Vector2(1280f, 720f), scaler.referenceResolution);
+        }
     }
 }
