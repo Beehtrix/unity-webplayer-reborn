@@ -619,10 +619,17 @@ testdata bundles (424,040 packed values in 4.x bundles):
 - Alpha is the top byte (bits 24 to 31). All 169 TextMesh colours in the 4.x bundles have `0xFF` there. The low
   byte is `0xFF` in only 46% of them, so alpha is not the low byte. Translucent values carry their alpha on top too:
   `0x5affffff` is white at about 35% (a ParticleSystem-class colour), `0x5c000000` is black at about 36%.
-- Red and blue order is `[verify]`. The data does not settle it. The shim takes red from the low byte, which is the
-  little-endian order of the memory bytes r, g, b, a. The other reading gives the Colossal Catastrophe menu colour
-  `0xFF31C0FD` as (49, 192, 253) instead of (253, 192, 49). The first is the more usual gold label colour, but that
-  is a judgement, not a measurement. Confirm against a 4.x game that reads the colour back.
+- Red is the low byte (bits 0 to 7), green is bits 8 to 15, and blue is bits 16 to 23 — matching the little-endian
+  memory order `r, g, b, a`. Confirmed on two 4.x little-endian bundles:
+  - *A Dance of Fire and Ice* (`ADanceofFireAndIce.unity3d`, Unity 4.5.2f1, format 9, `mainData`): `PlanetRed`
+    (`TrailRenderer`, class 96, PathId 205) has `m_Colors.m_Color[0] = 0x6D0000FF` (raw LE bytes `FF 00 00 6D`) and
+    `m_Color[1..3] = 0x750000FF` (`FF 00 00 75`) → `(255, 0, 0, 109/117)`; `PlanetBlue` (`TrailRenderer`, class 96,
+    PathId 206) has `m_Colors.m_Color[0] = 0x6DFF0000` (raw LE bytes `00 00 FF 6D`) and `m_Color[1] = 0x75FF0000`
+    (`00 00 FF 75`) → `(0, 0, 255, 109/117)`.
+  - *Colossal Catastrophe* (`Release.unity3d`, Unity 4.5.3f3, `mainData`): `Fire` (`ParticleSystem`, class 198,
+    PathId 1980) `ColorModule.gradient.maxGradient` keys are `0x0074F5FF` `(255, 245, 116, 0)` (pale yellow),
+    `0xFF006FFF` `(255, 111, 0, 255)` (fiery orange), and `0x000000FF` `(255, 0, 0, 0)` (red). This also confirms
+    the Colossal Catastrophe menu label `0xFF31C0FD` decodes to `(253, 192, 49, 255)` (gold).
 - Other unknown colour shapes are reported as loader warnings (`ValueBinder.Set`), not skipped silently.
 
 ---
@@ -701,7 +708,7 @@ serialized names. Field order after the `m_GameObject` PPtr:
 | `stopSimulation` | bool | not in the shim |
 | `autodestruct` | bool | `autodestruct` |
 
-The packed `rgba` decoding and its red/blue `[verify]` are described in section 9c. Simulation is not implemented.
+The packed `rgba` decoding is described in section 9c. Simulation is not implemented.
 
 ---
 

@@ -284,8 +284,8 @@ internal static class BuiltinComponentFactory
 
     /// <summary>
     /// Reads the five colour keys. The TypeTree has five ColorRGBA slots (colorAnimation[0..4]), each a packed UInt32
-    /// named rgba. Missing slots stay default. Decoding is shared with the other packed colours (ValueBinder);
-    /// its [verify] on the red/blue byte order applies here too. Not confirmed against a game that reads the colours back.
+    /// named rgba. Missing slots stay default. Decoding is shared with the other packed colours (ValueBinder), with
+    /// red in the low byte and alpha in the top byte (see docs/format-notes.md section 9c).
     /// </summary>
     private static UE.Color[] ReadParticleColors(TypeTreeObject raw, ValueBinder binder)
     {
