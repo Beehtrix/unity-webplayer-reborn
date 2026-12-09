@@ -63,6 +63,7 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver, ISceneLoaderLev
     private readonly int _declaredLevelCount;
     private readonly List<SerializedFile> _unnamedLevels = new();
     private readonly Dictionary<string, string> _parseErrors = new(StringComparer.Ordinal);
+    private bool _globalsApplied;
 
     /// <summary>Level payload keys: "level" followed by digits only.</summary>
     private static readonly Regex LevelEntryPattern = new("^level[0-9]+$", RegexOptions.CultureInvariant);
@@ -239,7 +240,8 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver, ISceneLoaderLev
 
     /// <summary>
     /// Loads one level. Index 0 is mainData (global managers apply first and that level's scene is returned); index N
-    /// is the file named level(N-1). Returned behaviours are in file order and have not received lifecycle calls.
+    /// is the file named level(N-1), and it applies mainData's global managers first when it is the first load
+    /// (without loading mainData's scene objects). Returned behaviours are in file order and have not received lifecycle calls.
     /// </summary>
     public LoadedScene LoadLevel(int index)
     {
@@ -287,7 +289,11 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver, ISceneLoaderLev
             try
             {
                 int start = _warnings.Count;
-                if (index == 0)
+
+                // Global managers (InputManager axes, TagManager layers) load once at startup in Unity, whichever
+                // scene boots. Level 0 keeps re-applying them on every load; any other level applies them the first
+                // time it loads, so a boot at --level N sees the same managers as a boot at level 0.
+                if (index == 0 || !_globalsApplied)
                 {
                     ApplyGlobalManagers();
                 }
@@ -435,11 +441,12 @@ public sealed class SceneLoader : ISceneLoader, IObjectResolver, ISceneLoaderLev
 
     /// <summary>
     /// Applies TagManager layer names to <see cref="UE.LayerMask"/> and the InputManager axes to <see cref="UE.Input"/>.
-    /// Called automatically by <see cref="LoadLevel"/>(0).
+    /// Called automatically by <see cref="LoadLevel"/>: on every load of level 0 and, for other levels, on the first load.
     /// </summary>
     public void ApplyGlobalManagers()
     {
         GlobalManagers globals = GetGlobalManagers();
+        _globalsApplied = true;
         UE.LayerMask.ClearLayers();
         for (int i = 0; i < globals.Layers.Count && i < 32; i++)
         {

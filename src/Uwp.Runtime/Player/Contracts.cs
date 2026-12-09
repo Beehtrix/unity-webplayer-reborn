@@ -52,7 +52,8 @@ public interface ISceneLoader
     /// <summary>
     /// Instantiates every GameObject/component of the level as shim objects, hydrates built-in components and
     /// MonoBehaviour fields, and returns the behaviours in file order WITHOUT having called Awake/OnEnable/Start
-    /// (the player loop owns lifecycle ordering).
+    /// (the player loop owns lifecycle ordering). The first load of any level applies the bundle's global managers
+    /// (mainData's InputManager and TagManager) before the scene is built, so a boot at any level sees them.
     /// </summary>
     LoadedScene LoadLevel(int index);
 }
