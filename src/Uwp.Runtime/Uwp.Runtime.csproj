@@ -9,6 +9,8 @@
     <ProjectReference Include="..\Uwp.Formats\Uwp.Formats.csproj" />
     <ProjectReference Include="..\UnityEngine\UnityEngine.csproj" />
     <ProjectReference Include="..\UnityEngine.UI\UnityEngine.UI.csproj" />
+    <ProjectReference Include="..\Boo.Lang\Boo.Lang.csproj" />
+    <ProjectReference Include="..\UnityScript.Lang\UnityScript.Lang.csproj" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Uwp.Formats.Tests" />

@@ -36,11 +36,12 @@ namespace Uwp.Formats.Tests
     {
         // (bundle name, level table count, level 1 file name, level 1 root count, level 1 behaviour count)
         // Root/behaviour counts come from the bundle's own level0 SerializedFile and are stable across runs.
+        // Tron's behaviour count includes MainGame and TronTrail, which construct once the clean-room Lang stubs bind (#91).
         private static readonly (string Bundle, int Levels, string File1, int Roots1, int Behaviours1)[] Samples =
         {
             ("angry-bots.unity3d", 4, "level0", 9, 1033),
             ("blurst.com__paper-moon__paper-moon.unity3d", 11, "level0", 8, 10),
-            ("a.dolimg.com__franchise__tron___unity__tron.unity3d", 2, "level0", 22, 182),
+            ("a.dolimg.com__franchise__tron___unity__tron.unity3d", 2, "level0", 22, 184),
         };
 
         private static SceneLoader OpenLoader(string path, out BundleFile bundle)
@@ -99,7 +100,7 @@ namespace Uwp.Formats.Tests
         [SkippableTheory]
         [InlineData("angry-bots.unity3d", 9, 1033)]
         [InlineData("blurst.com__paper-moon__paper-moon.unity3d", 8, 10)]
-        [InlineData("a.dolimg.com__franchise__tron___unity__tron.unity3d", 22, 182)]
+        [InlineData("a.dolimg.com__franchise__tron___unity__tron.unity3d", 22, 184)]
         public void Level1_is_the_scene_in_the_level0_file(string bundle, int expectedRoots, int expectedBehaviours)
         {
             // Before #85 was fixed, file level0 was never loaded: boot index 0 was mainData and index 1 was file
@@ -197,7 +198,9 @@ namespace Uwp.Formats.Tests
                     Assert.Equal(1, Application.loadedLevel);
                     Assert.Equal("level0", Application.loadedLevelName);
                     Assert.Equal(22, report.SceneRootObjects);
-                    Assert.Equal(182, report.SceneBehaviours);
+                    // 184, not 182: MainGame and TronTrail now construct (they were skipped while Boo.Lang and
+                    // UnityScript.Lang did not resolve, see #91).
+                    Assert.Equal(184, report.SceneBehaviours);
                 }
             }
             finally
