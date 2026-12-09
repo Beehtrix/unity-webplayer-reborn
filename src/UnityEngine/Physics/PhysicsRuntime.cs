@@ -34,6 +34,57 @@ namespace UnityEngine
 
         /// <summary>Advances the simulation by dt seconds.</summary>
         void Step(float dt);
+
+        /// <summary>Appends every hit of a capsule (segment p0..p1, radius) swept along direction.
+        /// Same conventions as Sweep: unsorted, source excluded and its ignore rules applied.
+        /// The default approximates the capsule with sphere sweeps along the segment and keeps the
+        /// nearest hit per collider; backends with a real capsule sweep override it.</summary>
+        void SweepCapsule(Vector3 p0, Vector3 p1, float radius, Vector3 direction, float maxDistance,
+                          int layerMask, Collider source, List<RaycastHit> hits)
+        {
+            const int Samples = 5;
+            List<RaycastHit> tmp = new List<RaycastHit>();
+            Dictionary<Collider, int> index = new Dictionary<Collider, int>();
+            for (int i = 0; i < Samples; i++)
+            {
+                Vector3 o = Vector3.Lerp(p0, p1, i / (float)(Samples - 1));
+                tmp.Clear();
+                Sweep(o, direction, maxDistance, radius, layerMask, source, tmp);
+                foreach (RaycastHit h in tmp)
+                {
+                    int at;
+                    if (index.TryGetValue(h.collider, out at))
+                    {
+                        if (h.distance < hits[at].distance) hits[at] = h;
+                    }
+                    else
+                    {
+                        index[h.collider] = hits.Count;
+                        hits.Add(h);
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>One contact point between two colliders after the last Step. Normal points from
+    /// B towards A. Trigger overlaps are reported too (Point/Normal may be approximate).</summary>
+    internal struct PhysicsContact
+    {
+        public Collider A;
+        public Collider B;
+        public Vector3 Point;
+        public Vector3 Normal;
+        public float Separation;
+    }
+
+    /// <summary>Optional backend capability: contact pairs produced by the last Step.
+    /// Implementations report enabled, active colliders only, skip pairs filtered by
+    /// Physics.IgnoreCollision / IgnoreLayerCollision, and may list a pair once per contact point.
+    /// Deciding which pairs get OnCollision*/OnTrigger* messages is the dispatcher's job.</summary>
+    internal interface IContactReporter
+    {
+        void GetContacts(List<PhysicsContact> contacts);
     }
 
     /// <summary>Internal registries shared by physics components and the query layer.</summary>
@@ -44,8 +95,28 @@ namespace UnityEngine
         private static readonly List<Collider[]> IgnorePairs = new List<Collider[]>();
         private static readonly bool[,] LayerIgnore = new bool[32, 32];
 
-        internal static void Register(Collider c) { Colliders.Add(c); }
-        internal static void Register(Rigidbody r) { Rigidbodies.Add(r); }
+        /// <summary>Bumped whenever something changes that a physics mirror must resync: registry
+        /// membership, active/enabled/shape state. Backends with a mirrored world (Bepu) use it to skip
+        /// their rescan when nothing changed. Transform moves are not tracked here; backends teleport
+        /// those poses on every sync (see KinematicPhysicsBackend / BepuPhysicsBackend.Refresh).</summary>
+        internal static int Version { get; private set; }
+
+        /// <summary>Marks the registry state dirty for physics mirrors. Called by the setters that
+        /// change collider/rigidbody shape and active state.</summary>
+        internal static void Touch() { Version++; }
+
+        internal static void Register(Collider c) { Colliders.Add(c); Touch(); }
+        internal static void Register(Rigidbody r) { Rigidbodies.Add(r); Touch(); }
+
+        /// <summary>Drops destroyed colliders and rigidbodies. Destroyed objects never come back, so this is safe
+        /// to call between queries or steps (used by the Bepu backend to keep its mirror small).</summary>
+        internal static void PruneDestroyed()
+        {
+            int before = Colliders.Count + Rigidbodies.Count;
+            Colliders.RemoveAll(c => (object)c == null || c.IsDestroyed);
+            Rigidbodies.RemoveAll(r => (object)r == null || r.IsDestroyed);
+            if (Colliders.Count + Rigidbodies.Count != before) Touch();
+        }
 
         internal static void SetIgnore(Collider a, Collider b, bool ignore)
         {
