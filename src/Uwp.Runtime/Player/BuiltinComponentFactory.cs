@@ -321,6 +321,7 @@ internal static class BuiltinComponentFactory
     private static UE.TextureFormat? ShimFormat(int unityId) => unityId switch
     {
         1 => UE.TextureFormat.Alpha8,
+        2 => UE.TextureFormat.ARGB4444,
         3 => UE.TextureFormat.RGB24,
         4 => UE.TextureFormat.RGBA32,
         5 => UE.TextureFormat.ARGB32,
