@@ -165,13 +165,32 @@ namespace UnityEngine
         internal static IPhysicsBackend Backend
         {
             get { return _backend; }
-            set { _backend = value ?? new KinematicPhysicsBackend(); }
+            set
+            {
+                _backend = value ?? new KinematicPhysicsBackend();
+                // (Re)installing a backend starts a new touching set: the dispatcher must not see
+                // pairs tracked for the previous backend (or a previous run) as its own state.
+                PhysicsMessages.Reset();
+            }
+        }
+
+        /// <summary>Clears per-run physics state: the dispatcher's touching-pair set and destroyed
+        /// registry entries. Called when the player loop resets the shim for a new scene or run,
+        /// so stale pairs never leak from one run into the next.</summary>
+        internal static void ResetState()
+        {
+            PhysicsMessages.Reset();
+            PhysicsRegistry.PruneDestroyed();
+            KinematicPhysicsBackend kinematic = _backend as KinematicPhysicsBackend;
+            if (kinematic != null) kinematic.ClearContactCache();
         }
 
         /// <summary>Called once per frame by the runtime (fixed-step in M5).</summary>
         internal static void Tick(float dt)
         {
-            _backend.Step(dt);
+            IPhysicsBackend backend = _backend;
+            backend.Step(dt);
+            PhysicsMessages.Dispatch(backend);
         }
     }
 }
