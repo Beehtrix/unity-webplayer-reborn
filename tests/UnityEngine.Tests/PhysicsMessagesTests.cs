@@ -53,8 +53,26 @@ namespace UnityEngine.Tests
 
         public PhysicsMessagesTests()
         {
+            // PhysicsRegistry is process-wide. A live collider or body that another test class left
+            // behind counts as a touching pair in TrackedPairCount if it overlaps this class's bands,
+            // so start from a registry with nothing alive in it.
+            DestroyLeftoverPhysicsObjects();
             PhysicsRuntime.Backend = new KinematicPhysicsBackend();
             PhysicsMessages.Reset();
+        }
+
+        private static void DestroyLeftoverPhysicsObjects()
+        {
+            foreach (Collider c in PhysicsRegistry.Colliders.ToArray())
+            {
+                if ((object)c != null && !c.IsDestroyed && (object)c.gameObject != null) Object.DestroyImmediate(c.gameObject);
+            }
+            foreach (Rigidbody rb in PhysicsRegistry.Rigidbodies.ToArray())
+            {
+                if ((object)rb != null && !rb.IsDestroyed && (object)rb.gameObject != null) Object.DestroyImmediate(rb.gameObject);
+            }
+            // Prunes the destroyed registry entries and clears the dispatcher's touching set.
+            PhysicsRuntime.ResetState();
         }
 
         public void Dispose()
