@@ -63,6 +63,25 @@ public class ValueBinderColorTests
     }
 
     [Fact]
+    public void PackedRgba_Observed4xRedBlueSamples_DecodeToExpectedChannels()
+    {
+        var binder = NewBinder(new List<string>());
+
+        // A Dance of Fire and Ice (4.5.2f1) mainData TrailRenderer colours:
+        // PlanetRed m_Color[0] = 0x6D0000FF (LE bytes FF 00 00 6D) -> pure red, alpha 109.
+        Assert.True(binder.TryConvert(Node("ColorRGBA", ("rgba", 0x6D0000FFu)), typeof(UE.Color), out object? planetRed));
+        AssertColor(1f, 0f, 0f, 0x6D / 255f, (UE.Color)planetRed!);
+
+        // PlanetBlue m_Color[0] = 0x6DFF0000 (LE bytes 00 00 FF 6D) -> pure blue, alpha 109.
+        Assert.True(binder.TryConvert(Node("ColorRGBA", ("rgba", 0x6DFF0000u)), typeof(UE.Color), out object? planetBlue));
+        AssertColor(0f, 0f, 1f, 0x6D / 255f, (UE.Color)planetBlue!);
+
+        // Colossal Catastrophe (4.5.3f3) mainData Fire ParticleSystem key1 = 0xFF006FFF -> fiery orange (255, 111, 0, 255).
+        Assert.True(binder.TryConvert(Node("ColorRGBA", ("rgba", 0xFF006FFFu)), typeof(UE.Color), out object? fireOrange));
+        AssertColor(1f, 0x6F / 255f, 0f, 1f, (UE.Color)fireOrange!);
+    }
+
+    [Fact]
     public void FloatRgbaChildren_ConvertToColor_ThreeXShape()
     {
         var warnings = new List<string>();
