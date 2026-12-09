@@ -579,10 +579,9 @@ A Unity 3.5 single-scene build may ship its only scene under the player build na
 `[verify]`: whether other builders use the same naming, and whether the header count always
 includes `mainData`, needs more samples.
 
-Legacy Unity 2.x bundles can carry a `mainData` that the current reader rejects: `shadows.unity3d`
-(2.0.2f2) stores a SerializedFile version 5 (below the supported 6 to 22), and
-`ff__big__beta...main.unity3d` (2.5.5b4) has a layout that fails the type-table parse. The
-loader reports these as unreadable level payloads instead of a bare "no levels" error.
+When a bundle's `mainData` is unreadable (corrupt or outside supported SerializedFile versions 5 to 22),
+the loader reports the parse failure instead of a bare "no levels" error. Legacy Unity 2.x bundles
+(`shadows.unity3d` 2.0.2f2 v5, `ff__big__beta...main.unity3d` 2.5.5b4 v7) are now supported (section 9b).
 
 The directory listing (section 2.5 or 4.3) is the source of truth for a given
 bundle. Do not infer contents from these names alone.
@@ -687,8 +686,9 @@ set `0x4000`), and strings are **not** 4-byte padded after their character array
 - `mainData` `PlayerSettings` (classId 129, PathId 1, 78 bytes): `companyName` (`00 00 00 12 "Unity Technologies"`,
   22 bytes, `22 % 4 == 2`) is followed immediately at offset 22 by `productName` (`00 00 00 0b "Shadow Demo"`,
   15 bytes, ending at offset 37, `37 % 4 == 1`), followed immediately by `defaultScreenWidth` (`00 00 04 00`).
-- From format 6 onward (confirmed on 2.1.0f5 v6, 2.5.1f5 v6, 2.5.5b4 v7, 2.6.1f3 v6, 3.4.1f5 v8, 4.3.4f1 v9,
-  and 5.3.3f1 v15), Unity sets `0x4000` on every `string`'s `Array` child (`meta=0x4001` / `0x4801`).
+- From format 6 onward (confirmed across v6, v7, v8, and v9 samples in `testdata/`, including 2.1.0f5 v6,
+  2.5.1f5 v6, 2.5.5b4 v7, 2.6.1f3 v6, 3.4.1f5 v8, and 4.3.4f1 v9), Unity sets `0x4000` on every `string`'s
+  `Array` child (`meta=0x4001` / `0x4801`).
   Therefore `TypeTreeDeserializer` must not hardcode a 4-byte align for `string` and instead let the
   normal `MetaFlag & 0x4000` rule govern alignment. With that fix, all 393 objects in `shadows` `mainData`
   and all 143 objects in `sharedassets-1.assets` decode with exact byte consumption (0 errors, 0 under-reads).
