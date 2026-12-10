@@ -48,9 +48,20 @@ dotnet src/Uwp.Cli/bin/Debug/net10.0/uwp.dll play path/to/game.unity3d
 | Command | What it does |
 |---|---|
 | `play <bundle> [--level N] [--width W] [--height H] [--fps N] [--frames N] [--physics bepu\|kinematic] [--mute] [--verbose]` | Launch the game in a window. `--mute` skips OpenAL; otherwise, an unavailable OpenAL device or library falls back to silence. `--verbose` shows OpenAL voice activity. |
-| `screenshot <bundle> [--frames N] [-o out.png] [--level N] [--width W] [--height H] [--fps N] [--physics bepu\|kinematic] [--verbose]` | Run N frames and save a PNG |
-| `run-headless <bundle> [--frames N] [--level N] [--json] [--physics bepu\|kinematic] [--verbose]` | Boot a level and step N frames without a window |
+| `screenshot <bundle> [--frames N] [-o out.png] [--press KEY@FRAME[:HOLD]]... [--level N] [--width W] [--height H] [--fps N] [--physics bepu\|kinematic] [--verbose]` | Run N frames and save a PNG. `--press` presses a key at a step, repeatable |
+| `run-headless <bundle> [--frames N] [--level N] [--json] [--physics bepu\|kinematic] [--press KEY@FRAME[:HOLD]]... [--verbose]` | Boot a level and step N frames without a window. `--press` presses a key at a step, repeatable |
 | `list <bundle>` | List files inside a bundle |
+
+### Scripted key presses
+
+`--press KEY@FRAME[:HOLD]` holds `KEY` for `HOLD` steps (default 1) starting at step `FRAME`, counted from boot; step 1 is the first frame. `KEY` is a `KeyCode` name such as `Return`, `Escape` or `Space`, or `Enter`. Repeat the flag to press more than once. It works for `screenshot` and `run-headless`; `play` takes its input from the real keyboard and rejects it. A press past `--frames` never fires and is reported as a warning.
+
+The BOXGAME gameplay capture in [#162](https://github.com/niketh-keshavan/unity-webplayer-reborn/pull/162) presses Enter twice, at the steps the title menu and the level start need:
+
+```sh
+uwp screenshot testdata/www.kongregate.com__boxgame.unity3d --frames 800 \
+    --press Return@391:6 --press Return@403:6 -o docs/screenshots/m4/boxgame-gameplay.png
+```
 
 ### Getting sound
 
