@@ -183,6 +183,18 @@ namespace UnityEngine
 
         public int renderQueue { get; set; }
 
+        /// <summary>
+        /// Copies the property values, shader keywords and render queue of source into this material. The shader is
+        /// left unchanged. Tags are not copied (the docs list values, keywords, render queue and GI flags).
+        /// </summary>
+        public void CopyPropertiesFromMaterial(Material source)
+        {
+            if (source == null) throw new ArgumentNullException("source");
+            foreach (var kv in source._values) _values[kv.Key] = kv.Value;
+            foreach (var k in source._keywords) _keywords.Add(k);
+            renderQueue = source.renderQueue;
+        }
+
         public int passCount
         {
             get { return 1; }

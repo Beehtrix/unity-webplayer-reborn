@@ -20,6 +20,7 @@ namespace UnityEngine
         private float _aspectOverride;
         private bool _orthographic;
         private int _cullingMask = -1;
+        private int _eventMask = -1; // UNVERIFIED default: Everything (-1)
         private Color _backgroundColor = new Color(0.19215686f, 0.3019608f, 0.4745098f, 0.019607844f);
         private CameraClearFlags _clearFlags = CameraClearFlags.Skybox;
         private Rect _rect = new Rect(0f, 0f, 1f, 1f);
@@ -93,6 +94,21 @@ namespace UnityEngine
             }
         }
 
+        /// <summary>
+        /// Fills cameras with the live cameras (same set as allCameras) and returns the number written. Larger arrays
+        /// are filled from the front; an array shorter than allCamerasCount throws ArgumentException, and null throws
+        /// NullReferenceException (both as the public docs describe).
+        /// </summary>
+        public static int GetAllCameras(Camera[] cameras)
+        {
+            if (cameras == null) throw new NullReferenceException("cameras is null");
+            Camera[] all = allCameras;
+            if (cameras.Length < all.Length)
+                throw new ArgumentException("Array is smaller than allCamerasCount", "cameras");
+            for (int i = 0; i < all.Length; i++) cameras[i] = all[i];
+            return all.Length;
+        }
+
         public static int allCamerasCount
         {
             get { return allCameras.Length; }
@@ -107,6 +123,16 @@ namespace UnityEngine
         }
 
         public bool orthographic
+        {
+            get { return _orthographic; }
+            set { _orthographic = value; }
+        }
+
+        /// <summary>
+        /// Pre-5.x name for orthographic (game MemberRef: Camera.get_isOrthoGraphic()). Alias only.
+        /// UNVERIFIED: whether the target version treated it as deprecated.
+        /// </summary>
+        public bool isOrthoGraphic
         {
             get { return _orthographic; }
             set { _orthographic = value; }
@@ -140,6 +166,16 @@ namespace UnityEngine
         {
             get { return _cullingMask; }
             set { _cullingMask = value; }
+        }
+
+        /// <summary>
+        /// Layer mask for the camera's event handling (used by GUI/event code such as NGUI's UICamera). Stored only:
+        /// the shim does not route events through it. Default -1 (Everything) is UNVERIFIED.
+        /// </summary>
+        public int eventMask
+        {
+            get { return _eventMask; }
+            set { _eventMask = value; }
         }
 
         public Color backgroundColor
