@@ -14,6 +14,9 @@ namespace Uwp.Runtime.Player;
 /// When nothing can be inferred, the shader is named Hidden/Builtin/&lt;pathID&gt; so unknown references stay distinct.
 /// </summary>
 /// <remarks>
+/// This is the fallback only: <see cref="SceneLoader"/> first resolves the reference through the generated built-in
+/// table (<c>Builtins/BuiltinResourceTable.Generated.cs</c>), which carries the declared shader name per Unity version.
+/// Only references that table does not cover (versions or IDs no corpus bundle uses) reach this class.
 /// Entries marked [verify] come from memory of the built-in fileID layout and are not confirmed against an engine
 /// binary. The required-property checks in <see cref="RequiredPropertiesFor"/> are what keep a wrong entry from being
 /// used silently.
@@ -99,7 +102,7 @@ public static class BuiltinShaders
         }
 
         string key = SceneLoader.NormalizeKey(externalPath);
-        return key switch
+        return key[(key.LastIndexOf('/') + 1)..] switch
         {
             "unity default resources" => Source.DefaultResources,
             "unity_builtin_extra" => Source.BuiltinExtra,
